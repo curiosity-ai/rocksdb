@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using RocksDb.Managed.Compression;
 using RocksDb.Managed.Db.Wide;
 using RocksDb.Managed.Env;
@@ -64,6 +65,11 @@ internal sealed class BlobDirectWriteManager : IDisposable
         /// <summary>Checksum method / value of the sealed file (empty without a checksum factory).</summary>
         public string ChecksumMethod = "";
         public byte[] ChecksumValue = [];
+        /// <summary>
+        /// DeferredFile::seal_status: the failure of the first seal attempt. The footer may be partly written, so the
+        /// file cannot be finalized again: every later seal (a retried flush of its generation) fails with it.
+        /// </summary>
+        public Exception? SealFailure;
     }
 
     private readonly IFileSystem _fs;
@@ -159,8 +165,19 @@ internal sealed class BlobDirectWriteManager : IDisposable
         if (f is not null && (f.ColumnFamilyId != columnFamilyId || f.Compression != compression
                               || (f.BlobCount > 0 && BlobLogFormat.HeaderSize + f.TotalBlobBytes + recordSize + BlobLogFormat.FooterSize > BlobFileSize)))
         {
-            // Rollover: the sealed file stays in the current generation.
-            Seal(f);
+            // Rollover: the sealed file stays in the current generation. A failed seal (DetachPartitionFile with
+            // seal_status) keeps the file in the generation and tracked, so the flush of that generation fails with
+            // the stored failure instead of publishing a table without it; the partition opens a new file for later
+            // writes.
+            try
+            {
+                Seal(f);
+            }
+            catch
+            {
+                _partitions[idx] = null;
+                throw;
+            }
             _current.Sealed.Add(Addition(f));
             _current.Deferred.Remove(f);
             _partitions[idx] = f = null;
@@ -212,17 +229,16 @@ internal sealed class BlobDirectWriteManager : IDisposable
     /// <summary>FinalizeBlobFile: footer, sync, close.</summary>
     private void Seal(OpenFile f)
     {
-        // Sealed by flush threads (several at once, also of this column family) while the write leader may be writing a
-        // new file's header: the footer is encoded into a buffer of its own.
-        Span<byte> footer = stackalloc byte[BlobLogFormat.FooterSize];
-        BlobLogFormat.EncodeFooter(footer, f.BlobCount, 0, 0);
-        Append(f.File, footer);
-        Sync(f.File);
-        // BlobLogWriter::AppendFooter: checksum method/value from the writer (empty without a checksum factory).
-        (byte[] checksum, string method) = FileChecksumHelper.GetChecksum(f.File);
-        if (checksum.Length == 0) method = "";
-        f.ChecksumMethod = method;
-        f.ChecksumValue = checksum;
+        if (f.SealFailure is not null) ExceptionDispatchInfo.Throw(f.SealFailure);
+        try
+        {
+            WriteFooter(f);
+        }
+        catch (Exception ex)
+        {
+            f.SealFailure = ex;
+            throw;
+        }
         f.File.Dispose();
         lock (_unsealed) _unsealed.Remove(f);
         _stats?.RecordTick(Ticker.BlobDbBlobFileBytesWritten, BlobLogFormat.FooterSize);
@@ -235,6 +251,22 @@ internal sealed class BlobDirectWriteManager : IDisposable
                 e.Reader?.ExtendVisibleSize(e.VisibleSize);
             }
         }
+    }
+
+    /// <summary>BlobLogWriter::AppendFooter: footer and sync, then the checksum of the writer.</summary>
+    private void WriteFooter(OpenFile f)
+    {
+        // Sealed by flush threads (several at once, also of this column family) while the write leader may be writing a
+        // new file's header: the footer is encoded into a buffer of its own.
+        Span<byte> footer = stackalloc byte[BlobLogFormat.FooterSize];
+        BlobLogFormat.EncodeFooter(footer, f.BlobCount, 0, 0);
+        Append(f.File, footer);
+        Sync(f.File);
+        // BlobLogWriter::AppendFooter: checksum method/value from the writer (empty without a checksum factory).
+        (byte[] checksum, string method) = FileChecksumHelper.GetChecksum(f.File);
+        if (checksum.Length == 0) method = "";
+        f.ChecksumMethod = method;
+        f.ChecksumValue = checksum;
     }
 
     private static BlobFileAddition Addition(OpenFile f) => new(f.FileNumber, f.BlobCount, f.TotalBlobBytes, f.ChecksumMethod, f.ChecksumValue);
@@ -271,7 +303,9 @@ internal sealed class BlobDirectWriteManager : IDisposable
 
     /// <summary>
     /// PrepareFlushAdditions: seals the files of <paramref name="generations"/> still open (idempotent: a retried flush
-    /// reuses the sealed files) and appends their MANIFEST additions.
+    /// reuses the sealed files) and appends their MANIFEST additions. A file whose seal failed stays first in
+    /// <see cref="BlobDirectWriteGeneration.Deferred"/> (and tracked) with its failure, which every later call rethrows
+    /// (upstream #15482: the flush must not install tables that reference a blob file missing from the MANIFEST).
     /// </summary>
     public static void PrepareFlushAdditions(IReadOnlyList<BlobDirectWriteGeneration> generations, BlobDirectWriteManager manager,
         List<BlobFileAddition> additions)
