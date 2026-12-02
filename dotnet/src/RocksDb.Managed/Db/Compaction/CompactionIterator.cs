@@ -71,6 +71,8 @@ internal sealed class CompactionIterator : IDisposable
         BlobIndex,
         BlobValue,
         Entity,
+        /// <summary>A merge-before-filter operand changed by the filter in <see cref="PrefilterUncombinedOutputs"/>.</summary>
+        Prefiltered,
     }
 
     private readonly InternalIterator _input;
@@ -83,6 +85,7 @@ internal sealed class CompactionIterator : IDisposable
     private readonly RangeDelAggregator _rangeDelAgg;
     private readonly Compaction? _compaction;
     private readonly CompactionFilter? _compactionFilter;
+    private readonly CompactionFilterMergeOrder _mergeOrder;
     private readonly bool _bottommostLevel;
     private readonly bool _enforceSingleDelContracts;
     private readonly int _level;
@@ -101,6 +104,16 @@ internal sealed class CompactionIterator : IDisposable
     private int _valuePrefixLength;
     private int _mergeOutIndex = -1;
     private bool _mergeInProgress;
+
+    // Merge-before-filter decisions for the current batch of uncombined operands (uncombined_decisions_). They are made
+    // before any operand is output, so kRemoveAndSkipUntil drops the whole batch, as in the default order. Per output
+    // index: KeepOperand, DropOperand, or the index of the changed value in _uncombinedValues.
+    private const int KeepOperand = -1;
+    private const int DropOperand = -2;
+    private int[]? _uncombinedDecisions;
+    private MergeOperandBuffer? _uncombinedValues;
+    private bool _uncombinedPrefiltered;
+    private int _prefilteredValueIndex;
 
     private bool _hasCurrentUserKey;
     private ulong _currentUserKeySequence;
@@ -171,6 +184,7 @@ internal sealed class CompactionIterator : IDisposable
         _rangeDelAgg = rangeDelAgg;
         _compaction = compaction;
         _compactionFilter = compactionFilter;
+        _mergeOrder = mergeHelper?.MergeOrder ?? CompactionFilterMergeOrder.FilterBeforeMerge;
         _bottommostLevel = compaction is not null && compaction.BottommostLevel && !compaction.Options.AllowIngestBehind;
         _enforceSingleDelContracts = enforceSingleDelContracts;
         _level = compaction?.StartLevel ?? 0;
@@ -201,11 +215,17 @@ internal sealed class CompactionIterator : IDisposable
         ValueSource.BlobIndex => BlobProcessor!.BlobIndexOutput,
         ValueSource.BlobValue => BlobProcessor!.BlobValueOutput,
         ValueSource.Entity => BlobProcessor!.EntityOutput,
+        ValueSource.Prefiltered => _uncombinedValues![_prefilteredValueIndex],
         _ => default,
     };
 
     public void SeekToFirst()
     {
+        if (_mergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter && _compactionFilter is not null
+            && (SnapshotChecker is not null || _tsSize != 0))
+        {
+            ThrowHelper.NotSupported(CompactionFilterMergeOrders.UnsupportedConfigurationMessage);
+        }
         NextFromInput();
         PrepareOutputIfNeeded();
     }
@@ -235,7 +255,11 @@ internal sealed class CompactionIterator : IDisposable
         if (_mergeOutIndex >= 0)
         {
             _mergeOutIndex++;
-            if (_mergeOutIndex < _mergeHelper!.OutputCount)
+            if (_mergeOutIndex < _mergeHelper!.OutputCount && _mergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter)
+            {
+                if (!SelectMergeOutput()) NextFromInput();
+            }
+            else if (_mergeOutIndex < _mergeHelper.OutputCount)
             {
                 SetFromMergeOutput();
                 _valid = true;
@@ -380,15 +404,21 @@ internal sealed class CompactionIterator : IDisposable
     /// blob-backed columns get a lazy <see cref="WideColumnBlobResolver"/> when the filter
     /// <see cref="CompactionFilter.SupportsFilterV4"/> (columns carry their blob index); otherwise their blob columns are
     /// resolved eagerly (the FilterV3 compatibility path of FilterV4).
+    /// <para>
+    /// <paramref name="mergeOutput"/>: the current entry is a merge result of a merge-before-filter compaction (#15517);
+    /// its value is read from the merge helper, and merge operands are offered as
+    /// <see cref="CompactionFilterValueType.MergeOperand"/>. Removing an operand drops it (<see cref="Valid"/> becomes false).
+    /// </para>
     /// </summary>
-    private void InvokeFilterIfNeeded(ref bool needSkip)
+    private void InvokeFilterIfNeeded(ref bool needSkip, bool mergeOutput)
     {
-        if (_compactionFilter is null || _ikeyType is not (EntryType.Value or EntryType.BlobIndex or EntryType.WideColumnEntity)) return;
+        if (_compactionFilter is null) return;
+        if (_ikeyType is not (EntryType.Value or EntryType.BlobIndex or EntryType.WideColumnEntity) && !(mergeOutput && _ikeyType == EntryType.Merge)) return;
         _filterValue.Clear();
         _filterSkipUntil.Clear();
         ReadOnlySpan<byte> userKey = _currentKey.UserKey;
-        ReadOnlySpan<byte> existing = _input.Value;
-        CompactionFilterValueType valueType = CompactionFilterValueType.Value;
+        ReadOnlySpan<byte> existing = mergeOutput ? Value : _input.Value;
+        CompactionFilterValueType valueType = _ikeyType == EntryType.Merge ? CompactionFilterValueType.MergeOperand : CompactionFilterValueType.Value;
         CompactionFilterDecision decision = CompactionFilterDecision.Undetermined;
         WideColumns? columns = null;
         Blob.CompactionBlobResolver? resolver = null;
@@ -460,6 +490,7 @@ internal sealed class CompactionIterator : IDisposable
             // FilterBlobByKey has no new_columns output: like upstream the entry becomes an entity without columns.
             SerializeFilterColumns(_filterNewColumns ??= new List<WideColumn>());
         }
+        if (_mergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter) decision = CheckMergeBeforeFilterDecision(decision);
         if (decision == CompactionFilterDecision.RemoveAndSkipUntil && _icmp.CompareUserKey(_filterSkipUntil.WrittenSpan, userKey) <= 0)
         {
             // Can't skip to a key smaller than the current one. Keep the key as per FilterV2 documentation.
@@ -468,6 +499,11 @@ internal sealed class CompactionIterator : IDisposable
         switch (decision)
         {
             case CompactionFilterDecision.Keep:
+                break;
+            case CompactionFilterDecision.Remove when _ikeyType == EntryType.Merge:
+                // Merge-before-filter: drop the operand (its effect is removed).
+                Stats.NumRecordDropUser++;
+                _valid = false;
                 break;
             case CompactionFilterDecision.Remove:
                 // convert the current key to a delete
@@ -484,7 +520,8 @@ internal sealed class CompactionIterator : IDisposable
                 Stats.NumRecordDropUser++;
                 break;
             case CompactionFilterDecision.ChangeValue:
-                if (_ikeyType != EntryType.Value)
+                // A changed merge operand stays a merge operand (merge-before-filter).
+                if (_ikeyType is not (EntryType.Value or EntryType.Merge))
                 {
                     _ikeyType = EntryType.Value;
                     _currentKey.UpdateInternalKey(_ikeySequence, EntryType.Value);
@@ -513,6 +550,189 @@ internal sealed class CompactionIterator : IDisposable
             default:
                 throw new RocksDbException(StatusCode.NotSupported, "Compaction filter decision " + decision + " is not supported");
         }
+    }
+
+    /// <summary>
+    /// The merge-before-filter decision check of InvokeFilterIfNeeded: kPurge on a value or entity becomes kRemove (an
+    /// ordinary Delete; SingleDelete cannot be mixed with Merge history); kPurge and kChangeWideColumnEntity on an operand,
+    /// and the stacked BlobDB decisions, fail the compaction.
+    /// </summary>
+    private CompactionFilterDecision CheckMergeBeforeFilterDecision(CompactionFilterDecision decision)
+    {
+        bool operand = _ikeyType == EntryType.Merge;
+        switch (decision)
+        {
+            case CompactionFilterDecision.Keep:
+            case CompactionFilterDecision.Remove:
+            case CompactionFilterDecision.ChangeValue:
+            case CompactionFilterDecision.RemoveAndSkipUntil:
+                return decision;
+            case CompactionFilterDecision.Purge when !operand:
+                return CompactionFilterDecision.Remove;
+            case CompactionFilterDecision.ChangeWideColumnEntity when !operand:
+                return decision;
+            default:
+                // Partial results and untouched operands must remain valid merge operands: neither SingleDelete nor an
+                // entity replacement represents an operand. kChangeBlobIndex / kIOError belong to stacked BlobDB.
+                throw new RocksDbException(StatusCode.NotSupported, "Invalid decision for merge-before-filter value type");
+        }
+    }
+
+    /// <summary>
+    /// Port of PrefilterUncombinedOutputs: filters every operand of an uncombined merge batch before any of them is
+    /// output (operands visible to a snapshot are kept as they are). A skip decision drops the whole batch: the input is
+    /// moved to the skip target and false is returned.
+    /// </summary>
+    private bool PrefilterUncombinedOutputs()
+    {
+        MergeHelper mh = _mergeHelper!;
+        _uncombinedPrefiltered = true;
+        MergeOperandBuffer values = _uncombinedValues ??= new MergeOperandBuffer();
+        values.Clear();
+        int n = mh.OutputCount;
+        if (_uncombinedDecisions is null || _uncombinedDecisions.Length < n)
+        {
+            _uncombinedDecisions = new int[Math.Max(n, 2 * (_uncombinedDecisions?.Length ?? 4))];
+        }
+        for (int i = 0; i < n; i++)
+        {
+            _mergeOutIndex = i;
+            SetFromMergeOutput();
+            _valid = true;
+            int decision = KeepOperand;
+            if (mh.OperandEligible(_ikeySequence))
+            {
+                bool needSkip = false;
+                InvokeFilterIfNeeded(ref needSkip, mergeOutput: true);
+                if (needSkip)
+                {
+                    // Newer operands of this batch were not output yet, so the skip drops the whole batch.
+                    _mergeOutIndex = -1;
+                    _valid = false;
+                    _input.Seek(_skipUntilKey.Key);
+                    return false;
+                }
+                if (!_valid)
+                {
+                    decision = DropOperand;
+                }
+                else if (_valueSource == ValueSource.Filter)
+                {
+                    values.PushNewer(_filterValue.WrittenSpan);
+                    decision = values.Count - 1;
+                }
+            }
+            _uncombinedDecisions[i] = decision;
+        }
+        _mergeOutIndex = 0;
+        return true;
+    }
+
+    /// <summary>
+    /// Port of SelectMergeOutput (merge-before-filter): positions on the first output of the merge helper at or after
+    /// the current merge output index that survives the filter. A full or partial result is filtered when none of its
+    /// operands is visible to a snapshot; a full result removed by the filter becomes a Delete that goes through
+    /// <see cref="ProcessDeletion"/>. Returns false when the batch is exhausted (or skipped); the input is then at the
+    /// first entry after the batch.
+    /// </summary>
+    private bool SelectMergeOutput()
+    {
+        MergeHelper mh = _mergeHelper!;
+        bool prefiltered = _compactionFilter is not null && mh.Outcome == MergeHelper.MergeOutcome.Uncombined;
+        if (prefiltered && !_uncombinedPrefiltered && !PrefilterUncombinedOutputs()) return false;
+        while (_mergeOutIndex < mh.OutputCount)
+        {
+            _cancellation.ThrowIfCancellationRequested();
+            SetFromMergeOutput();
+            _valid = true;
+            if (prefiltered)
+            {
+                int decision = _uncombinedDecisions![_mergeOutIndex];
+                if (decision == DropOperand)
+                {
+                    _valid = false;
+                }
+                else if (decision >= 0)
+                {
+                    _valueSource = ValueSource.Prefiltered;
+                    _prefilteredValueIndex = decision;
+                }
+            }
+            else if (mh.AggregateEligible && _compactionFilter is not null)
+            {
+                bool needSkip = false;
+                InvokeFilterIfNeeded(ref needSkip, mergeOutput: true);
+                if (needSkip)
+                {
+                    _mergeOutIndex = -1;
+                    _valid = false;
+                    _input.Seek(_skipUntilKey.Key);
+                    return false;
+                }
+                if (_valid && _ikeyType == EntryType.Deletion)
+                {
+                    _currentUserKeySequence = _ikeySequence;
+                    ulong prevSnapshot = 0;
+                    _currentUserKeySnapshot = _visibleAtTip ? _earliestSnapshot : FindEarliestVisibleSnapshot(_ikeySequence, out prevSnapshot);
+                    ProcessDeletion(prevSnapshot, inputAlreadyAdvanced: true);
+                }
+            }
+            if (_valid) return true;
+            _mergeOutIndex++;
+        }
+        _mergeOutIndex = -1;
+        // An uncombined batch was written out (or dropped): a base value may still follow, so the snapshot stripe check
+        // must not skip it.
+        if (_mergeInProgress) _hasCurrentUserKey = false;
+        return false;
+    }
+
+    /// <summary>
+    /// Port of ProcessDeletion: the obsolete-deletion and bottommost-deletion branches of NextFromInput, shared with
+    /// merge-before-filter results removed by the filter. Returns false when the current entry is not such a deletion
+    /// (it is then output as is). <paramref name="inputAlreadyAdvanced"/>: the input is already past the entry.
+    /// </summary>
+    private bool ProcessDeletion(ulong prevSnapshot, bool inputAlreadyAdvanced)
+    {
+        bool gcEligibleDeletion = _ikeyType == EntryType.Deletion || (_ikeyType == EntryType.DeletionWithTimestamp && _cmpWithHistoryTsLow < 0);
+        if (_compaction is not null && gcEligibleDeletion
+            && !_compaction.Options.AllowIngestBehind
+            && DefinitelyInSnapshot(_ikeySequence, _earliestSnapshot)
+            && _compaction.KeyNotExistsBeyondOutputLevel(_currentKey.UserKey, _levelPtrs))
+        {
+            // For this user key: (1) there is no data in higher levels, (2) data in lower levels will have larger
+            // sequence numbers, (3) data in layers being compacted here with smaller sequence numbers will be dropped
+            // in the next few iterations (rule A). Therefore this deletion marker is obsolete and can be dropped.
+            _valid = false;
+            Stats.NumRecordDropObsolete++;
+            if (!_bottommostLevel) Stats.NumOptimizedDelDropObsolete++;
+            if (!inputAlreadyAdvanced) _input.Next();
+        }
+        else if (gcEligibleDeletion && _bottommostLevel)
+        {
+            // Handle the case where we have a delete key at the bottom most level. We can skip outputting the key
+            // iff there are no subsequent puts for this key.
+            _valid = false;
+            if (!inputAlreadyAdvanced) _input.Next();
+            // Skip over all versions of this key that happen to occur in the same snapshot range as the delete.
+            while (InputHasSameUserKey(out ulong nextSeq, out _) && (prevSnapshot == 0 || DefinitelyNotInSnapshot(nextSeq, prevSnapshot)))
+            {
+                _cancellation.ThrowIfCancellationRequested();
+                _input.Next();
+            }
+            // If you find you still need to output a row with this key, we need to output the delete too.
+            if (InputHasSameUserKey(out _, out _))
+            {
+                _valueSource = ValueSource.Empty;
+                _valid = true;
+                _atNext = true;
+            }
+        }
+        else
+        {
+            return false;
+        }
+        return true;
     }
 
     /// <summary>kChangeWideColumnEntity: WideColumnsHelper::SortColumns + WideColumnSerialization::Serialize of the new columns into _filterValue.</summary>
@@ -586,7 +806,7 @@ internal sealed class CompactionIterator : IDisposable
                 _lastKeySeqZeroed = false;
                 _currentKeyCommitted = KeyCommitted(_ikeySequence);
                 // Apply the compaction filter to the first committed version of the user key.
-                if (_currentKeyCommitted) InvokeFilterIfNeeded(ref needSkip);
+                if (_currentKeyCommitted) InvokeFilterIfNeeded(ref needSkip, mergeOutput: false);
             }
             else
             {
@@ -598,7 +818,7 @@ internal sealed class CompactionIterator : IDisposable
                 {
                     _currentKeyCommitted = KeyCommitted(_ikeySequence);
                     // Apply the compaction filter to the first committed version of the user key.
-                    if (_currentKeyCommitted) InvokeFilterIfNeeded(ref needSkip);
+                    if (_currentKeyCommitted) InvokeFilterIfNeeded(ref needSkip, mergeOutput: false);
                 }
             }
 
@@ -647,36 +867,9 @@ internal sealed class CompactionIterator : IDisposable
                 Stats.NumRecordDropHidden++;
                 _input.Next();
             }
-            else if (_compaction is not null && (_ikeyType == EntryType.Deletion || (_ikeyType == EntryType.DeletionWithTimestamp && _cmpWithHistoryTsLow < 0))
-                     && !_compaction.Options.AllowIngestBehind
-                     && DefinitelyInSnapshot(_ikeySequence, _earliestSnapshot)
-                     && _compaction.KeyNotExistsBeyondOutputLevel(_currentKey.UserKey, _levelPtrs))
+            else if (_ikeyType is EntryType.Deletion or EntryType.DeletionWithTimestamp && ProcessDeletion(prevSnapshot, inputAlreadyAdvanced: false))
             {
-                // For this user key: (1) there is no data in higher levels, (2) data in lower levels will have larger
-                // sequence numbers, (3) data in layers being compacted here with smaller sequence numbers will be dropped
-                // in the next few iterations (rule A). Therefore this deletion marker is obsolete and can be dropped.
-                Stats.NumRecordDropObsolete++;
-                if (!_bottommostLevel) Stats.NumOptimizedDelDropObsolete++;
-                _input.Next();
-            }
-            else if ((_ikeyType == EntryType.Deletion || (_ikeyType == EntryType.DeletionWithTimestamp && _cmpWithHistoryTsLow < 0)) && _bottommostLevel)
-            {
-                // Handle the case where we have a delete key at the bottom most level. We can skip outputting the key
-                // iff there are no subsequent puts for this key.
-                _input.Next();
-                // Skip over all versions of this key that happen to occur in the same snapshot range as the delete.
-                while (InputHasSameUserKey(out ulong nextSeq, out _) && (prevSnapshot == 0 || DefinitelyNotInSnapshot(nextSeq, prevSnapshot)))
-                {
-                    _cancellation.ThrowIfCancellationRequested();
-                    _input.Next();
-                }
-                // If you find you still need to output a row with this key, we need to output the delete too.
-                if (InputHasSameUserKey(out _, out _))
-                {
-                    _valueSource = ValueSource.Empty;
-                    _valid = true;
-                    _atNext = true;
-                }
+                // Dropped or kept by ProcessDeletion.
             }
             else if (_ikeyType == EntryType.ValuePreferredSeqno && DefinitelyInSnapshot(_ikeySequence, _earliestSnapshot)
                      && (_bottommostLevel || (_compaction is not null && _compaction.KeyNotExistsBeyondOutputLevel(_currentKey.UserKey, _levelPtrs))))
@@ -716,7 +909,13 @@ internal sealed class CompactionIterator : IDisposable
                 // We know the merge type entry is not hidden, otherwise we would have hit (A).
                 MergeUntilResult r = _mergeHelper!.MergeUntil(_input, _rangeDelAgg, prevSnapshot, _bottommostLevel);
                 _mergeInProgress = r == MergeUntilResult.MergeInProgress;
-                if (_mergeHelper.OutputCount > 0)
+                _uncombinedPrefiltered = false;
+                if (_mergeHelper.OutputCount > 0 && _mergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter)
+                {
+                    _mergeOutIndex = 0;
+                    SelectMergeOutput();
+                }
+                else if (_mergeHelper.OutputCount > 0)
                 {
                     _mergeOutIndex = 0;
                     SetFromMergeOutput();
@@ -950,6 +1149,7 @@ internal sealed class CompactionIterator : IDisposable
         _filterValue.Dispose();
         _filterSkipUntil.Dispose();
         _filterBlobResolver?.Dispose();
+        _uncombinedValues?.Dispose();
         _skipUntilKey.Dispose();
     }
 }

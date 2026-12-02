@@ -29,6 +29,7 @@ internal sealed partial class DbImpl
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(options);
         VerifyNewColumnFamilyOptions?.Invoke(options);
+        ValidateCompactionFilterOptions(options);
         ColumnFamilyOptions opts = PrepareCfOptions(options);
         RegisterComparator(opts);
         // Leads synchronously once the DB has synchronous writers (see LeadsSynchronously); an asynchronous call
