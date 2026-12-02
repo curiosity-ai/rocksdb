@@ -1,5 +1,6 @@
 using RocksDb.Managed.Env;
 using RocksDb.Managed.Options;
+using RocksDb.Managed.Tests.Db;
 using static RocksDb.Managed.Tests.Db.DbTestUtil;
 
 namespace RocksDb.Managed.Tests.Options;
@@ -320,5 +321,124 @@ public sealed class DynamicOptionsTests
         Assert.IsTrue(OffpeakTimeOption.TryParseTimeRange("1:5-23:59", out int start, out int end));
         Assert.AreEqual(3900, start);
         Assert.AreEqual(86340, end);
+    }
+
+    // ---- #15552: SetOptions skips requests that change no option value (db/db_options_test.cc) -------------------
+
+    /// <summary>True if <paramref name="action"/> wrote a new OPTIONS file.</summary>
+    private static bool WritesOptionsFile(IFileSystem fs, Action action)
+    {
+        string? before = OptionsFile.FindLatestOptionsFile(fs, DbPath);
+        action();
+        return OptionsFile.FindLatestOptionsFile(fs, DbPath) != before;
+    }
+
+    /// <summary>Runs <paramref name="action"/> while OPTIONS file writes fail and returns its error.</summary>
+    private static RocksDbException FailOptionsFileWrites(FaultInjectionFileSystem fs, Action action)
+    {
+        fs.FailMatching("OPTIONS", FaultOps.Create | FaultOps.Append | FaultOps.Rename, int.MaxValue, InjectedFaultKind.IOError);
+        try
+        {
+            return Assert.ThrowsExactly<RocksDbException>(action);
+        }
+        finally
+        {
+            fs.ClearFailMatching();
+        }
+    }
+
+    /// <summary>Port of DBOptionsTest.SetOptionsSkipsUnchangedValues.</summary>
+    [TestMethod]
+    public void SetOptionsSkipsUnchangedValues()
+    {
+        MemoryFileSystem fs = NewFs();
+        using RocksDatabase db = RocksDatabase.Open(DbPath, NewOptions(fs));
+        KeyValuePair<string, string>[] opts =
+        [
+            P("periodic_compaction_seconds", "4800"), P("memtable_prefix_bloom_size_ratio", "0.1"),
+            P("compaction_options_universal", "{min_merge_width=4}"),
+        ];
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetOptions(opts)), "a request that changes nothing is skipped");
+
+        // A request that does not parse changes nothing, so the next request that changes nothing is still skipped.
+        Assert.AreEqual(StatusCode.InvalidArgument, Rejects(() => db.SetOptions([P("no_such_option", "1")])).Code);
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions([P("periodic_compaction_seconds", "9600")])));
+        Assert.AreEqual(9600UL, db.DefaultColumnFamily.Options.PeriodicCompactionSeconds);
+
+        // A very small change to a double value is still a change.
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions([P("memtable_prefix_bloom_size_ratio", "0")])));
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions([P("memtable_prefix_bloom_size_ratio", "0.0000001")])));
+
+        // The typed overloads skip an unchanged request too.
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.DefaultColumnFamily.SetOptions(static o => o.PeriodicCompactionSeconds = 9600)));
+    }
+
+    /// <summary>Port of DBOptionsTest.SetOptionsAlwaysAppliesTableFactoryFields.</summary>
+    [TestMethod]
+    public void SetOptionsAlwaysAppliesTableFactoryFields()
+    {
+        MemoryFileSystem fs = NewFs();
+        using RocksDatabase db = RocksDatabase.Open(DbPath, NewOptions(fs));
+        // A table factory field is an object option: applied in full even when its value does not change.
+        KeyValuePair<string, string>[] opts = [P("table_factory.block_size", "8192")];
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+    }
+
+    /// <summary>Port of DBOptionsTest.SetOptionsRewritesOptionsFileAfterWriteFailure.</summary>
+    [TestMethod]
+    public void SetOptionsRewritesOptionsFileAfterWriteFailure()
+    {
+        var fs = new FaultInjectionFileSystem(NewFs());
+        using RocksDatabase db = RocksDatabase.Open(DbPath, NewOptions(fs));
+        KeyValuePair<string, string>[] opts = [P("write_buffer_size", "1048576")];
+        Assert.AreEqual(StatusCode.IOError, FailOptionsFileWrites(fs, () => db.SetOptions(opts)).Code);
+        Assert.AreEqual(1048576UL, db.DefaultColumnFamily.Options.WriteBufferSize);
+
+        // Only the OPTIONS file has the old value, so the same request is applied again before it is skipped.
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+        Assert.AreEqual(1048576UL, LatestOptions(fs).FindColumnFamily("default")!.WriteBufferSize);
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetOptions(opts)));
+    }
+
+    /// <summary>Port of DBOptionsTest.SetDBOptionsRewritesStaleOptionsFile.</summary>
+    [TestMethod]
+    public void SetDbOptionsRewritesStaleOptionsFile()
+    {
+        var fs = new FaultInjectionFileSystem(NewFs());
+        DbOptions o = NewOptions(fs);
+        // SetDBOptions changes a bytes_per_sync of 0 to 1MB. Start with 1MB, so a request with the current values changes nothing.
+        o.BytesPerSync = 1024 * 1024;
+        using RocksDatabase db = RocksDatabase.Open(DbPath, o);
+        KeyValuePair<string, string>[] dbOpts =
+            [P("max_background_jobs", db.GetDBOptions().MaxBackgroundJobs.ToString(System.Globalization.CultureInfo.InvariantCulture))];
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetDBOptions(dbOpts)));
+
+        KeyValuePair<string, string>[] cfOpts = [P("write_buffer_size", "1048576")];
+        Assert.AreEqual(StatusCode.IOError, FailOptionsFileWrites(fs, () => db.SetOptions(cfOpts)).Code);
+
+        // The same SetDBOptions request now writes the stale OPTIONS file again, and then it is skipped.
+        Assert.IsTrue(WritesOptionsFile(fs, () => db.SetDBOptions(dbOpts)));
+        Assert.AreEqual(1048576UL, LatestOptions(fs).FindColumnFamily("default")!.WriteBufferSize);
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetDBOptions(dbOpts)));
+
+        // The OPTIONS file is up to date, so SetOptions skips the same request.
+        Assert.IsFalse(WritesOptionsFile(fs, () => db.SetOptions(cfOpts)));
+    }
+
+    /// <summary>Port of DBOptionsTest.SetOptionsReportsDroppedColumnFamily.</summary>
+    [TestMethod]
+    public void SetOptionsReportsDroppedColumnFamily()
+    {
+        MemoryFileSystem fs = NewFs();
+        using RocksDatabase db = RocksDatabase.Open(DbPath, NewOptions(fs));
+        ColumnFamily one = db.CreateColumnFamily("one", new ColumnFamilyOptions());
+        string writeBufferSize = one.Options.WriteBufferSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        db.DropColumnFamily(one);
+        // A request that changes nothing still fails on a dropped column family.
+        Assert.AreEqual(StatusCode.ColumnFamilyDropped, Rejects(() => one.SetOptions([P("write_buffer_size", writeBufferSize)])).Code);
     }
 }

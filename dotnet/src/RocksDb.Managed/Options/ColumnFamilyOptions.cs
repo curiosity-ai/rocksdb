@@ -614,6 +614,13 @@ public sealed class ColumnFamilyOptions : PersistedOptions<ColumnFamilyOptions>
     {
         var c = new ColumnFamilyOptions();
         c.CopyFrom(this);
+        // CopyFrom goes through the OPTIONS-file text, which rounds doubles to 6 decimals: copy them exactly.
+        c.MemtablePrefixBloomSizeRatio = MemtablePrefixBloomSizeRatio;
+        c.ExperimentalMempurgeThreshold = ExperimentalMempurgeThreshold;
+        c.ReadTriggeredCompactionThreshold = ReadTriggeredCompactionThreshold;
+        c.MaxBytesForLevelMultiplier = MaxBytesForLevelMultiplier;
+        c.BlobGarbageCollectionAgeCutoff = BlobGarbageCollectionAgeCutoff;
+        c.BlobGarbageCollectionForceThreshold = BlobGarbageCollectionForceThreshold;
         c._comparator = _comparator;
         c._mergeOperator = _mergeOperator;
         c._prefixExtractor = _prefixExtractor;
