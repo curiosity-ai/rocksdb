@@ -496,7 +496,12 @@ struct CompactionServiceJobInfo {
 
   // The execution pool selected for this job, independent of later DB option
   // updates.
-  bool use_separate_remote_compaction_pool = false;
+  bool separate_remote_compaction_pool_selected = false;
+
+  // True if the compaction filter uses
+  // CompactionFilter::MergeOrder::kMergeBeforeFilter, so the worker must
+  // support that order.
+  bool merge_before_filter = false;
 
   CompactionServiceJobInfo() {}
   CompactionServiceJobInfo(std::string db_name_, std::string db_id_,
@@ -542,6 +547,15 @@ class CompactionService : public Customizable {
 
   // Returns the name of this compaction service.
   const char* Name() const override = 0;
+
+  // Returns true if RocksDB may send compactions whose filter uses
+  // CompactionFilter::MergeOrder::kMergeBeforeFilter to this service. A
+  // worker that cannot honor the order (for example, an older RocksDB
+  // version) causes a local fallback after the remote attempt, before any
+  // output is imported. With the default (false), such compactions run
+  // locally. Called without the DB mutex; must be cheap, must not block, and
+  // must not call into the DB.
+  virtual bool SupportsMergeBeforeFilter() const { return false; }
 
   // Schedule compaction to be processed remotely.
   virtual CompactionServiceScheduleResponse Schedule(
@@ -2186,6 +2200,8 @@ class MultiScanArgs {
     rolling_prefetch = other.rolling_prefetch;
     rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
   }
@@ -2195,6 +2211,8 @@ class MultiScanArgs {
         rolling_prefetch(other.rolling_prefetch),
         rolling_prefetch_window_size(other.rolling_prefetch_window_size),
         use_async_io(other.use_async_io),
+        use_parallel_async_io_block_decompression(
+            other.use_parallel_async_io_block_decompression),
         reverse(other.reverse),
         io_dispatcher(std::move(other.io_dispatcher)),
         comp_(other.comp_),
@@ -2208,6 +2226,8 @@ class MultiScanArgs {
     rolling_prefetch = other.rolling_prefetch;
     rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
     return *this;
@@ -2222,6 +2242,8 @@ class MultiScanArgs {
       rolling_prefetch = other.rolling_prefetch;
       rolling_prefetch_window_size = other.rolling_prefetch_window_size;
       use_async_io = other.use_async_io;
+      use_parallel_async_io_block_decompression =
+          other.use_parallel_async_io_block_decompression;
       reverse = other.reverse;
       io_dispatcher = std::move(other.io_dispatcher);
     }
@@ -2288,6 +2310,8 @@ class MultiScanArgs {
     rolling_prefetch = other.rolling_prefetch;
     rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
   }
@@ -2325,6 +2349,12 @@ class MultiScanArgs {
   // When true, BlockBasedTableIterator will use ReadAsync() for reading blocks
   // When false, it will use synchronous MultiRead().
   bool use_async_io = false;
+
+  // EXPERIMENTAL: Materialize asynchronously read blocks in parallel using
+  // the Env::Priority::READ thread pool. If that pool has no workers,
+  // materialization remains inline. PerfContext counters for blocks
+  // materialized on pool threads are not attributed to the calling thread.
+  bool use_parallel_async_io_block_decompression = false;
 
   // Scan ranges in reverse order. Ranges are still specified in comparator
   // order as [start, limit), and reverse scans require bounded ranges.
@@ -2996,6 +3026,30 @@ struct CompactRangeOptions {
   // Default: false
   bool exclusive_manual_compaction = false;
 
+  // If true, discard values referencing integrated external blob files absent
+  // from each compaction's input Version. A lost scalar value becomes a
+  // deletion at its original sequence number and timestamp. Wide entities
+  // retain available columns and become deletions only when no columns remain.
+  // If the default column is lost but other columns survive, Get() returns OK
+  // with an empty value; GetEntity() returns the surviving columns.
+  //
+  // This option deliberately discards unavailable data. It is intended for
+  // offline repair after best-efforts recovery. Legacy BlobDB is unsupported.
+  // The check uses blob indices and Version metadata, so it does not detect
+  // files missing on disk whose metadata is still present. Filters, merges,
+  // and blob garbage collection can still require blob payload reads and
+  // propagate their errors.
+  //
+  // Applies only to this CompactRange call. Selected SST files are rewritten,
+  // including bottommost files even when bottommost_level_compaction is kSkip.
+  // The bottommost pass skips files already rewritten by this call when
+  // selecting inputs.
+  // Repair runs locally and bypasses DBOptions::compaction_service, which does
+  // not currently support this repair policy. FIFO compaction returns
+  // NotSupported.
+  // Default: false
+  bool skip_missing_blob_files = false;
+
   // If true, compacted files will be moved to the minimum level capable
   // of holding the data or given level (specified non-negative target_level).
   bool change_level = false;
@@ -3240,6 +3294,28 @@ struct IngestExternalFileOptions {
   // multiple files at once.
   int file_opening_threads = 1;
 
+  // If true, ingestion fails with Status::InvalidArgument (and no files are
+  // ingested) if any file is already too old for the column family to keep
+  // without recompaction or deletion. This avoids publishing data that, for
+  // example, should already have been processed by a compaction filter. A
+  // file is too old if
+  // * for leveled or universal compaction, the age of its contents, from the
+  //   creation time recorded in the file (see `periodic_compaction_seconds` on
+  //   how ingested files are aged), exceeds the effective
+  //   `periodic_compaction_seconds` (including any RocksDB-picked default and,
+  //   for universal compaction, the effect of `ttl`), or
+  // * for FIFO compaction, the age of its newest data, as estimated by FIFO
+  //   TTL compaction (from the newest key time recorded in the file, or else
+  //   its oldest ancestor time, or else its creation time), exceeds `ttl`, so
+  //   that FIFO compaction would already treat the file as expired.
+  // Nothing is rejected if the applicable `periodic_compaction_seconds` or
+  // `ttl` is 0 (disabled), and a file without the recorded time (e.g. from an
+  // older SstFileWriter) is not rejected. Leveled `ttl` is not considered
+  // because it does not limit how long data can be kept: it only moves data
+  // out of the levels above the last level, where an ingested file is then
+  // compacted down soon after ingestion.
+  bool reject_too_old_file = false;
+
   bool operator==(const IngestExternalFileOptions& rhs) const = default;
 };
 
@@ -3354,6 +3430,11 @@ struct TraceOptions {
 struct ImportColumnFamilyOptions {
   // Can be set to true to move the files instead of copying them.
   bool move_files = false;
+  // Like IngestExternalFileOptions::reject_too_old_file, using the
+  // `file_creation_time` from the import metadata, or from the file itself if
+  // the metadata does not have one. If any file is rejected, the import fails
+  // with Status::InvalidArgument.
+  bool reject_too_old_file = false;
 };
 
 // Options used with DB::GetApproximateSizes()

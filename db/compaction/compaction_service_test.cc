@@ -38,6 +38,7 @@
 #include "rocksdb/utilities/options_util.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/unique_id_impl.h"
+#include "test_util/merge_filter_test_util.h"
 #include "test_util/mock_time_env.h"
 #include "util/cast_util.h"
 #include "util/defer.h"
@@ -326,6 +327,21 @@ class MyTestCompactionService : public CompactionService {
 
   const char* Name() const override { return kClassName(); }
 
+  bool SupportsMergeBeforeFilter() const override {
+    return supports_merge_before_filter_;
+  }
+
+  void SetSupportsMergeBeforeFilter(bool value) {
+    supports_merge_before_filter_ = value;
+  }
+
+  void SetWorkerCompactionFilter(
+      const CompactionFilter* filter,
+      std::shared_ptr<CompactionFilterFactory> factory) {
+    options_.compaction_filter = filter;
+    options_.compaction_filter_factory = std::move(factory);
+  }
+
   CompactionServiceScheduleResponse Schedule(
       const CompactionServiceJobInfo& info,
       const std::string& compaction_service_input) override {
@@ -564,6 +580,7 @@ class MyTestCompactionService : public CompactionService {
  private:
   std::atomic_int compaction_num_{0};
   Options options_;
+  bool supports_merge_before_filter_ = false;
   CompactionServiceJobInfo start_info_;
   CompactionServiceJobInfo wait_info_;
   bool is_override_start_status_ = false;
@@ -748,6 +765,521 @@ TEST_F(CompactionServiceTest, RemotePoolPropertyDoesNotCreatePool) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteFullResults) {
+  for (bool use_factory : {false, true}) {
+    for (bool blobs : {false, true}) {
+      for (CompactionFilter::Decision decision :
+           {CompactionFilter::Decision::kKeep,
+            CompactionFilter::Decision::kChangeValue,
+            CompactionFilter::Decision::kRemove,
+            CompactionFilter::Decision::kPurge}) {
+        if (use_factory &&
+            decision == CompactionFilter::Decision::kChangeValue) {
+          continue;
+        }
+        SCOPED_TRACE(blobs);
+        SCOPED_TRACE(use_factory);
+        SCOPED_TRACE(static_cast<int>(decision));
+        test::MergeFilterTrace trace;
+        test::RecordingMergeFilter filter(
+            CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+        filter.replacement = "replacement";
+        auto factory = std::make_shared<test::RecordingMergeFilterFactory>(
+            CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+        Options options = CurrentOptions();
+        options.disable_auto_compactions = true;
+        options.enable_blob_files = blobs;
+        options.min_blob_size = 1;
+        options.merge_operator =
+            std::make_shared<test::RecordingMergeOperator>(&trace);
+        if (use_factory) {
+          options.compaction_filter_factory = factory;
+        } else {
+          options.compaction_filter = &filter;
+        }
+        ReopenWithCompactionService(&options);
+        GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+        ASSERT_OK(Put("a", "older"));
+        ASSERT_OK(Flush());
+        const Snapshot* snapshot = db_->GetSnapshot();
+        MoveFilesToLevel(2);
+        const int previous_jobs = GetCompactionService()->GetCompactionNum();
+        filter.value_decision = decision;
+        factory->value_decision = decision;
+        ASSERT_OK(Put("a", "base"));
+        ASSERT_OK(Flush());
+        ASSERT_OK(Merge("a", "M"));
+        ASSERT_OK(Flush());
+        trace.Clear();
+        std::vector<LiveFileMetaData> files;
+        db_->GetLiveFilesMetaData(&files);
+        std::vector<std::string> inputs;
+        for (const auto& file : files) {
+          if (file.level == 0) {
+            inputs.push_back(file.relative_filename);
+          }
+        }
+        CompactionOptions compact;
+        ASSERT_OK(db_->CompactFiles(compact, inputs, 1));
+        ASSERT_EQ(previous_jobs + 1,
+                  GetCompactionService()->GetCompactionNum());
+        ASSERT_TRUE(GetCompactionService()
+                        ->GetCompactionInfoForStart()
+                        .merge_before_filter);
+        ASSERT_EQ((std::vector<std::string>{"full:a:baseM", "value:a:baseM"}),
+                  trace.Events());
+        CompactionServiceResult result;
+        GetCompactionService()->GetResult(&result);
+        ASSERT_OK(result.status);
+        ASSERT_EQ(kCompactionServiceMergeBeforeFilterVersion,
+                  result.merge_before_filter_version);
+        ASSERT_FALSE(result.merge_order_mismatch);
+        const std::string expected =
+            decision == CompactionFilter::Decision::kKeep ? "baseM"
+            : decision == CompactionFilter::Decision::kChangeValue
+                ? "replacement"
+                : "NOT_FOUND";
+        ASSERT_EQ(expected, Get("a"));
+        ReadOptions read;
+        read.snapshot = snapshot;
+        std::string old_value;
+        ASSERT_OK(db_->Get(read, "a", &old_value));
+        ASSERT_EQ("older", old_value);
+        db_->ReleaseSnapshot(snapshot);
+      }
+    }
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteAcknowledgmentFallback) {
+  for (uint64_t acknowledgment : {uint64_t{0}, uint64_t{2}}) {
+    test::MergeFilterTrace trace;
+    test::RecordingMergeFilter filter(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    filter.value_decision = CompactionFilter::Decision::kPurge;
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.merge_operator =
+        std::make_shared<test::RecordingMergeOperator>(&trace);
+    options.compaction_filter = &filter;
+    ReopenWithCompactionService(&options);
+    GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+    GetCompactionService()->SetWaitResultMutator(
+        [acknowledgment](std::string* serialized) {
+          CompactionServiceResult result;
+          ASSERT_OK(CompactionServiceResult::Read(*serialized, &result));
+          ASSERT_OK(result.status);
+          result.merge_before_filter_version = acknowledgment;
+          serialized->clear();
+          ASSERT_OK(result.Write(serialized));
+        });
+    ASSERT_OK(Put("a", "base"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("a", "M"));
+    ASSERT_OK(Flush());
+    trace.Clear();
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ(1, GetCompactionService()->GetCompactionNum());
+    ASSERT_EQ(1, GetCompactionService()->GetUseLocalInstallationCount());
+    ASSERT_EQ((std::vector<std::string>{"full:a:baseM", "value:a:baseM",
+                                        "full:a:baseM", "value:a:baseM"}),
+              trace.Events());
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemotePartialAndDeclined) {
+  for (bool partial_success : {false, true}) {
+    for (CompactionFilter::Decision decision :
+         {CompactionFilter::Decision::kKeep,
+          CompactionFilter::Decision::kChangeValue,
+          CompactionFilter::Decision::kRemove}) {
+      SCOPED_TRACE(partial_success);
+      SCOPED_TRACE(static_cast<int>(decision));
+      test::MergeFilterTrace trace;
+      auto merge = std::make_shared<test::RecordingMergeOperator>(&trace);
+      merge->partial_success = partial_success;
+      test::RecordingMergeFilter filter(
+          CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+      filter.operand_decision = decision;
+      filter.replacement = "X";
+      Options options = CurrentOptions();
+      options.disable_auto_compactions = true;
+      options.compaction_filter = &filter;
+      options.merge_operator = merge;
+      ReopenWithCompactionService(&options);
+      GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+      ASSERT_OK(Put("a", "base"));
+      ASSERT_OK(Flush());
+      MoveFilesToLevel(2);
+      ASSERT_OK(Merge("a", "A"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(Merge("a", "B"));
+      ASSERT_OK(Flush());
+      trace.Clear();
+      std::vector<LiveFileMetaData> files;
+      db_->GetLiveFilesMetaData(&files);
+      std::vector<std::string> inputs;
+      for (const auto& file : files) {
+        if (file.level == 0) {
+          inputs.push_back(file.relative_filename);
+        }
+      }
+      CompactionOptions compact;
+      ASSERT_OK(db_->CompactFiles(compact, inputs, 1));
+      ASSERT_EQ(0, GetCompactionService()->GetUseLocalInstallationCount());
+      ASSERT_EQ(partial_success
+                    ? (std::vector<std::string>{"partial:a:AB", "operand:a:AB"})
+                    : (std::vector<std::string>{"partial:a:AB", "operand:a:B",
+                                                "operand:a:A"}),
+                trace.Events());
+      const std::string expected =
+          decision == CompactionFilter::Decision::kKeep ? "baseAB"
+          : decision == CompactionFilter::Decision::kChangeValue
+              ? (partial_success ? "baseX" : "baseXX")
+              : "base";
+      ASSERT_EQ(expected, Get("a"));
+    }
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteErrorsDoNotFallback) {
+  for (bool factory_mismatch : {false, true}) {
+    test::MergeFilterTrace trace;
+    auto merge = std::make_shared<test::RecordingMergeOperator>(&trace);
+    test::RecordingMergeFilter filter(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    auto factory = std::make_shared<test::RecordingMergeFilterFactory>(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.merge_operator = merge;
+    options.compaction_filter = &filter;
+    ReopenWithCompactionService(&options);
+    GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+    if (factory_mismatch) {
+      factory->instance_order =
+          CompactionFilter::MergeOrder::kFilterBeforeMerge;
+      GetCompactionService()->SetWorkerCompactionFilter(nullptr, factory);
+    } else {
+      merge->fail_full = true;
+      merge->failure_scope = MergeOperator::OpFailureScope::kTryMerge;
+    }
+    ASSERT_OK(Put("a", "base"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("a", "M"));
+    ASSERT_OK(Flush());
+    trace.Clear();
+    Status status = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+    ASSERT_FALSE(status.ok());
+    ASSERT_EQ(0, GetCompactionService()->GetUseLocalInstallationCount());
+    CompactionServiceResult result;
+    GetCompactionService()->GetResult(&result);
+    ASSERT_FALSE(result.status.ok());
+    ASSERT_FALSE(result.merge_order_mismatch);
+    ASSERT_TRUE(result.output_files.empty());
+    if (factory_mismatch) {
+      ASSERT_TRUE(status.IsInvalidArgument());
+      ASSERT_TRUE(trace.Events().empty());
+    }
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteInvalidDecline) {
+  test::MergeFilterTrace trace;
+  test::RecordingMergeFilter filter(
+      CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.compaction_filter = &filter;
+  options.merge_operator =
+      std::make_shared<test::RecordingMergeOperator>(&trace);
+  ReopenWithCompactionService(&options);
+  GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+  GetCompactionService()->SetWaitResultMutator([](std::string* serialized) {
+    CompactionServiceResult result;
+    ASSERT_OK(CompactionServiceResult::Read(*serialized, &result));
+    ASSERT_OK(result.status);
+    result.status = Status::IOError("Injected worker error");
+    result.merge_order_mismatch = true;
+    result.merge_before_filter_version = 0;
+    result.stats.num_input_records = 0;
+    result.output_files.clear();
+    serialized->clear();
+    ASSERT_OK(result.Write(serialized));
+  });
+  ASSERT_OK(Put("a", "base"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("a", "M"));
+  ASSERT_OK(Flush());
+  Status status = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  ASSERT_TRUE(status.IsCorruption());
+  ASSERT_EQ("baseM", Get("a"));
+  ASSERT_EQ(0, GetCompactionService()->GetUseLocalInstallationCount());
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteWorkerOrderMismatch) {
+  for (bool new_order_primary : {false, true}) {
+    test::MergeFilterTrace trace;
+    test::RecordingMergeFilter legacy(
+        CompactionFilter::MergeOrder::kFilterBeforeMerge, &trace);
+    test::RecordingMergeFilter newer(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.merge_operator =
+        std::make_shared<test::RecordingMergeOperator>(&trace);
+    options.compaction_filter = new_order_primary ? &newer : &legacy;
+    ReopenWithCompactionService(&options);
+    GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+    GetCompactionService()->SetWorkerCompactionFilter(
+        new_order_primary ? &legacy : &newer, nullptr);
+    ASSERT_OK(Put("a", "base"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("a", "M"));
+    ASSERT_OK(Flush());
+    trace.Clear();
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    ASSERT_EQ("baseM", Get("a"));
+    ASSERT_EQ(1, GetCompactionService()->GetUseLocalInstallationCount());
+    CompactionServiceResult result;
+    GetCompactionService()->GetResult(&result);
+    ASSERT_TRUE(result.status.IsNotSupported());
+    ASSERT_TRUE(result.merge_order_mismatch);
+    ASSERT_TRUE(result.output_files.empty());
+    ASSERT_EQ(0, result.stats.num_input_records);
+    ASSERT_EQ(0, GetCompactorStatistics()->getTickerCount(COMPACT_WRITE_BYTES));
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterNullWorkerFilterRunsRemotely) {
+  test::MergeFilterTrace trace;
+  auto factory = std::make_shared<test::RecordingMergeFilterFactory>(
+      CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+  factory->return_null = true;
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.merge_operator =
+      std::make_shared<test::RecordingMergeOperator>(&trace);
+  options.compaction_filter_factory = factory;
+  ReopenWithCompactionService(&options);
+  GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+  GetCompactionService()->SetWorkerCompactionFilter(nullptr, factory);
+  ASSERT_OK(Put("a", "base"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("a", "M"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ("baseM", Get("a"));
+  // Without a filter both orders give the same output, so the worker accepts.
+  ASSERT_EQ(1, GetCompactionService()->GetCompactionNum());
+  ASSERT_EQ(0, GetCompactionService()->GetUseLocalInstallationCount());
+  CompactionServiceResult result;
+  GetCompactionService()->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_FALSE(result.merge_order_mismatch);
+  ASSERT_EQ(kCompactionServiceMergeBeforeFilterVersion,
+            result.merge_before_filter_version);
+  for (const std::string& event : trace.Events()) {
+    ASSERT_EQ(0, event.rfind("full:", 0)) << event;
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteEntityAndStoredPurge) {
+  for (bool blobs : {false, true}) {
+    test::MergeFilterTrace trace;
+    test::RecordingMergeFilter filter(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.enable_blob_files = blobs;
+    options.min_blob_size = 0;
+    options.compaction_filter = &filter;
+    options.merge_operator =
+        std::make_shared<test::RecordingMergeOperator>(&trace);
+    ReopenWithCompactionService(&options);
+    GetCompactionService()->SetSupportsMergeBeforeFilter(true);
+    ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "a",
+                             {{"", "A"}, {"extra", "payload"}}));
+    ASSERT_OK(Put("b", "base"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("a", "B"));
+    ASSERT_OK(Merge("b", "operand"));
+    ASSERT_OK(Flush());
+    trace.Clear();
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::vector<std::string> inputs;
+    inputs.reserve(files.size());
+    for (const auto& file : files) {
+      inputs.push_back(file.relative_filename);
+    }
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, 1));
+    ASSERT_EQ(
+        (std::vector<std::string>{"full:a:AB", "entity:a:AB",
+                                  "full:b:baseoperand", "value:b:baseoperand"}),
+        trace.Events());
+    PinnableWideColumns columns;
+    ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "a",
+                             &columns));
+    ASSERT_EQ((WideColumns{{"", "AB"}, {"extra", "payload"}}),
+              columns.columns());
+    filter.value_decision = CompactionFilter::Decision::kPurge;
+    filter.blob_decision = CompactionFilter::Decision::kPurge;
+    trace.Clear();
+    files.clear();
+    inputs.clear();
+    db_->GetLiveFilesMetaData(&files);
+    inputs.reserve(files.size());
+    for (const auto& file : files) {
+      inputs.push_back(file.relative_filename);
+    }
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, 2));
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+    ASSERT_EQ(2, GetCompactionService()->GetCompactionNum());
+    ASSERT_EQ(0, GetCompactionService()->GetUseLocalInstallationCount());
+    if (blobs) {
+      ASSERT_GT(filter.blob_key_calls.load(), 0);
+    }
+    CompactRangeOptions compact;
+    compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+  }
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteWireVersions) {
+  for (bool new_order : {false, true}) {
+    CompactionServiceInput input;
+    input.merge_before_filter = new_order;
+    std::string serialized;
+    ASSERT_OK(input.Write(&serialized));
+    // Both orders use the existing format; old workers ignore the new field.
+    ASSERT_EQ(1, DecodeFixed32(serialized.data()));
+    CompactionServiceInput decoded;
+    ASSERT_OK(CompactionServiceInput::Read(serialized, &decoded));
+    ASSERT_EQ(new_order, decoded.merge_before_filter);
+  }
+  {
+    // A request from an old primary has no field and decodes as legacy order.
+    CompactionServiceInput decoded;
+    decoded.merge_before_filter = true;
+    std::string legacy(sizeof(uint32_t), '\0');
+    EncodeFixed32(&legacy[0], 1);
+    legacy += "output_level=0;";
+    ASSERT_OK(CompactionServiceInput::Read(legacy, &decoded));
+    ASSERT_FALSE(decoded.merge_before_filter);
+  }
+  CompactionServiceResult decoded;
+  decoded.merge_before_filter_version = 1;
+  decoded.merge_order_mismatch = true;
+  std::string legacy(sizeof(uint32_t), '\0');
+  EncodeFixed32(&legacy[0], 1);
+  legacy += "output_level=0;";
+  ASSERT_OK(CompactionServiceResult::Read(legacy, &decoded));
+  ASSERT_OK(decoded.status);
+  ASSERT_EQ(0, decoded.merge_before_filter_version);
+  ASSERT_FALSE(decoded.merge_order_mismatch);
+}
+
+TEST_F(CompactionServiceTest, MergeBeforeFilterLocalSubcompactions) {
+  class CompletionCounter : public EventListener {
+   public:
+    void OnSubcompactionCompleted(const SubcompactionJobInfo& info) override {
+      EXPECT_FALSE(info.stats.is_remote_compaction);
+      completions.fetch_add(1);
+    }
+    std::atomic<uint64_t> completions{0};
+  };
+  for (bool use_factory : {false, true}) {
+    test::MergeFilterTrace trace;
+    test::RecordingMergeFilter direct(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    auto factory = std::make_shared<test::RecordingMergeFilterFactory>(
+        CompactionFilter::MergeOrder::kMergeBeforeFilter, &trace);
+    factory->value_decision = CompactionFilter::Decision::kPurge;
+    auto listener = std::make_shared<CompletionCounter>();
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.max_subcompactions = 4;
+    options.target_file_size_base = 32 << 10;
+    options.compression = kNoCompression;
+    options.merge_operator =
+        std::make_shared<test::RecordingMergeOperator>(&trace);
+    options.listeners.push_back(listener);
+    if (use_factory) {
+      options.compaction_filter_factory = factory;
+    } else {
+      options.compaction_filter = &direct;
+    }
+    ReopenWithCompactionService(&options);
+    constexpr int kKeys = 4096;
+    const std::string base(1024, 'A');
+    for (int i = 0; i < kKeys; ++i) {
+      ASSERT_OK(Put(Key(i), base));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 0; i < kKeys; ++i) {
+      ASSERT_OK(Merge(Key(i), "B"));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_EQ(0, factory->creations.load());
+    trace.Clear();
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::vector<std::string> inputs;
+    for (const auto& file : files) {
+      inputs.push_back(file.relative_filename);
+    }
+    std::atomic<uint64_t> local_routes{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::ShouldUseLocalCompaction:MergeBeforeFilterLocal",
+        [&](void*) { local_routes.fetch_add(1); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    CompactionOptions compact;
+    compact.max_subcompactions = 4;
+    ASSERT_OK(db_->CompactFiles(compact, inputs, 1));
+    const uint64_t subcompactions = listener->completions.load();
+    ASSERT_GT(subcompactions, 1);
+    ASSERT_EQ(use_factory ? subcompactions : 0, factory->creations.load());
+    ASSERT_EQ(0, GetCompactionService()->GetCompactionNum());
+    ASSERT_EQ(0, GetCompactorStatistics()->getTickerCount(COMPACT_WRITE_BYTES));
+    if (use_factory) {
+      ASSERT_EQ(0, GetPrimaryStatistics()->getTickerCount(COMPACT_WRITE_BYTES));
+    } else {
+      ASSERT_GT(GetPrimaryStatistics()->getTickerCount(COMPACT_WRITE_BYTES), 0);
+    }
+    std::map<std::string, size_t> full_positions;
+    size_t values = 0;
+    const std::vector<std::string> events = trace.Events();
+    for (size_t i = 0; i < events.size(); ++i) {
+      const size_t colon = events[i].find(':');
+      const size_t last_colon = events[i].find(':', colon + 1);
+      const std::string key =
+          events[i].substr(colon + 1, last_colon - colon - 1);
+      if (events[i].compare(0, colon, "full") == 0) {
+        ASSERT_TRUE(full_positions.emplace(key, i).second);
+      } else {
+        ASSERT_EQ("value", events[i].substr(0, colon));
+        ASSERT_EQ(1, full_positions.count(key));
+        ASSERT_LT(full_positions.at(key), i);
+        ++values;
+      }
+    }
+    ASSERT_EQ(kKeys, full_positions.size());
+    ASSERT_EQ(kKeys, values);
+    for (int i = 0; i < kKeys; ++i) {
+      ASSERT_EQ(use_factory ? "NOT_FOUND" : base + "B", Get(Key(i)));
+    }
+    ASSERT_EQ(subcompactions, local_routes.load());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+  }
+}
+
 TEST_F(CompactionServiceTest, BasicCompactions) {
   Options options = CurrentOptions();
   options.max_open_files = -1;
@@ -768,6 +1300,25 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
   SyncPoint::GetInstance()->DisableProcessing();
   VerifyTestData();
+
+  // Remote compaction outputs record DB ownership as local ones would
+  {
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    int num_compaction_outputs = 0;
+    for (const auto& f : live_files) {
+      const DataFileProvenance info =
+          DataFileProvenance::DecodeFrom(f.data_file_provenance);
+      if (info.origin == DataFileProvenance::Origin::kCompaction) {
+        ++num_compaction_outputs;
+      } else {
+        EXPECT_EQ(info.origin, DataFileProvenance::Origin::kFlush);
+      }
+      EXPECT_GT(f.db_ownership_start_time, 0U);
+      EXPECT_EQ(f.db_ownership_start_time, f.file_creation_time);
+    }
+    EXPECT_GT(num_compaction_outputs, 0);
+  }
 
   auto my_cs = GetCompactionService();
   ASSERT_GE(my_cs->GetCompactionNum(), 1);
@@ -1051,6 +1602,61 @@ TEST_F(CompactionServiceTest, SkipWALRecoveryInOpenAndCompact) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(CompactionServiceTest, MissingBlobRepairRunsLocallyPerCall) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(Put("key", "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+
+  MyTestCompactionService* service = GetCompactionService();
+  const int remote_compactions = service->GetCompactionNum();
+  CompactRangeOptions repair;
+  repair.skip_missing_blob_files = true;
+  std::atomic<bool> canceled{true};
+  repair.canceled = &canceled;
+  ASSERT_EQ(db_->CompactRange(repair, nullptr, nullptr).code(),
+            Status::kIncomplete);
+  ASSERT_EQ(service->GetCompactionNum(), remote_compactions);
+
+  canceled.store(false);
+  ASSERT_OK(db_->CompactRange(repair, nullptr, nullptr));
+  ASSERT_EQ(service->GetCompactionNum(), remote_compactions);
+  ASSERT_EQ(Get("key"), "value2");
+
+  ASSERT_OK(Put("key", "value3"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions regular;
+  regular.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(regular, nullptr, nullptr));
+  ASSERT_GT(service->GetCompactionNum(), remote_compactions);
+  ASSERT_EQ(Get("key"), "value3");
+}
+
+TEST_F(CompactionServiceTest, MissingBlobRepairRejectsFIFOWithoutFlushing) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleFIFO;
+  options.num_levels = 1;
+  options.max_open_files = -1;
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(Put("sst", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("memtable", "value"));
+  ASSERT_EQ(TotalTableFiles(), 1);
+
+  CompactRangeOptions repair;
+  repair.skip_missing_blob_files = true;
+  ASSERT_EQ(db_->CompactRange(repair, nullptr, nullptr).code(),
+            Status::kNotSupported);
+  ASSERT_EQ(TotalTableFiles(), 1);
+  ASSERT_EQ(Get("sst"), "value");
+  ASSERT_EQ(Get("memtable"), "value");
+  ASSERT_EQ(GetCompactionService()->GetCompactionNum(), 0);
 }
 
 TEST_F(CompactionServiceTest, ManualCompaction) {
@@ -4147,6 +4753,11 @@ TEST_F(CompactionServiceTest, RejectsExcessiveCrossSubcompactionBlobGarbage) {
   ASSERT_OK(Put("post-fallback", "writable"));
 }
 
+// Bounds each wait for background progress in the remote compaction pool
+// tests, so that a hang fails the test instead of blocking it. It is only meant
+// to catch hangs, not to bound how long a slow host may take.
+constexpr std::chrono::minutes kProgressTimeout{10};
+
 enum class LocalRouting { kRemote, kSchedule, kWait, kInvalidResult };
 
 class PoolTestCompactionService : public MyTestCompactionService {
@@ -4205,7 +4816,7 @@ class PoolTestCompactionService : public MyTestCompactionService {
 
   bool WaitForRemote(int count) {
     std::unique_lock<std::mutex> lock(wait_mutex_);
-    bool ready = wait_cv_.wait_for(lock, std::chrono::seconds(10),
+    bool ready = wait_cv_.wait_for(lock, kProgressTimeout,
                                    [&] { return waiting_ >= count; });
     EXPECT_GE(waiting_, count);
     return ready;
@@ -4248,7 +4859,7 @@ class PoolPressureListener : public EventListener {
 
   BackgroundJobPressure WaitForCompactionPressure() {
     std::unique_lock<std::mutex> lock(mutex_);
-    EXPECT_TRUE(cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+    EXPECT_TRUE(cv_.wait_for(lock, kProgressTimeout, [&] {
       return pressure_.compaction_scheduled > 0;
     }));
     return pressure_;
@@ -4270,18 +4881,18 @@ class ShortcutCompactionListener : public EventListener {
   explicit ShortcutCompactionListener(bool gate) : gate_(gate) {}
 
   void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     moved_files = info.stats.num_input_files_trivially_moved;
     ++begun;
   }
 
   void OnCompactionPreCommit(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++precommitted;
   }
 
   void OnCompactionCompleted(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++completed;
   }
 
@@ -4304,19 +4915,20 @@ class CompactionContextListener : public EventListener {
  public:
   void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    EXPECT_TRUE(jobs_
-                    .emplace(std::make_pair(info.cf_id, info.job_id),
-                             Counts{info.use_separate_remote_compaction_pool})
-                    .second);
+    EXPECT_TRUE(
+        jobs_
+            .emplace(std::make_pair(info.cf_id, info.job_id),
+                     Counts{info.separate_remote_compaction_pool_selected})
+            .second);
     ++begun_;
-    gated_jobs_ += info.use_separate_remote_compaction_pool ? 1 : 0;
+    gated_jobs_ += info.separate_remote_compaction_pool_selected ? 1 : 0;
   }
 
   void OnSchedule(const CompactionServiceJobInfo& info) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, static_cast<int>(info.job_id >> 32)});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++scheduled_;
   }
@@ -4325,7 +4937,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++it->second.begun;
   }
@@ -4334,7 +4946,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++it->second.completed;
   }
@@ -4343,7 +4955,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     EXPECT_EQ(it->second.begun, 3);
     EXPECT_EQ(it->second.completed, 3);
@@ -4354,7 +4966,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     EXPECT_TRUE(it->second.precommitted);
     jobs_.erase(it);
@@ -4390,15 +5002,15 @@ class CompactFilesPoolGateListener : public EventListener {
   explicit CompactFilesPoolGateListener(bool gate) : gate_(gate) {}
   void OnCompactionBegin(DB*, const CompactionJobInfo&) override { ++parents; }
   void OnSchedule(const CompactionServiceJobInfo& info) {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++scheduled;
   }
   void OnSubcompactionBegin(const SubcompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++begun;
   }
   void OnSubcompactionCompleted(const SubcompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++completed;
   }
   std::atomic<int> parents{0};
@@ -4412,6 +5024,12 @@ class CompactFilesPoolGateListener : public EventListener {
 
 class DedicatedCompactionPoolTest : public CompactionServiceTest {
  protected:
+  DedicatedCompactionPoolTest() {
+    // Durability is not under test, and each fsync can take seconds on a busy
+    // shared disk.
+    env_->skip_fsync_ = true;
+  }
+
   Options SetUpCompactions(
       LocalRouting routing, int subcompactions = 1, int local_threads = 1,
       int local_limit = 1, int num_levels = 7, bool separate_pool = true,
@@ -4528,7 +5146,7 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
 
   bool WaitForLocal(int started, int credit_waits, int finished = 0) {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    bool ready = local_cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+    bool ready = local_cv_.wait_for(lock, kProgressTimeout, [&] {
       return local_started_ >= started && credit_waits_ >= credit_waits &&
              local_finished_ >= finished;
     });
@@ -4633,7 +5251,7 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
     });
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
+      EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout,
                                      [&] { return completed; }));
     }
     coordinator.join();
@@ -4720,13 +5338,13 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
         &occupy, priority);
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                     [&] { return occupied; }));
+      EXPECT_TRUE(
+          local_cv_.wait_for(lock, kProgressTimeout, [&] { return occupied; }));
     }
     EXPECT_OK(dbfull()->EnableAutoCompaction({handles_[0], handles_[1]}));
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+      EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout, [&] {
         return queued >= std::min(4, 2 * subcompactions);
       }));
       abort_requested = true;
@@ -4744,11 +5362,11 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
     bool abort_finished;
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      abort_finished = local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                          [&] { return aborted; });
+      abort_finished =
+          local_cv_.wait_for(lock, kProgressTimeout, [&] { return aborted; });
       EXPECT_TRUE(abort_finished);
       if (abort_finished) {
-        EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+        EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout, [&] {
           return env_->GetThreadPoolQueueLen(priority) ==
                  static_cast<unsigned int>(subcompactions);
         }));
@@ -4849,7 +5467,7 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
     });
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+      EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout, [&] {
         return queued == 1 && credit_waits_ >= 2;
       }));
     }
@@ -4870,8 +5488,8 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
     });
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                     [&] { return canceled; }));
+      EXPECT_TRUE(
+          local_cv_.wait_for(lock, kProgressTimeout, [&] { return canceled; }));
     }
     ReleaseLocal();
     ReleasePools();
@@ -4908,8 +5526,8 @@ class DedicatedCompactionPoolTest : public CompactionServiceTest {
     canceled.store(true, std::memory_order_release);
     {
       std::unique_lock<std::mutex> lock(local_mutex_);
-      EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                     [&] { return done; }));
+      EXPECT_TRUE(
+          local_cv_.wait_for(lock, kProgressTimeout, [&] { return done; }));
       EXPECT_EQ(local_started_, 1);
       EXPECT_EQ(local_finished_, 0);
     }
@@ -5104,7 +5722,7 @@ TEST_P(RemoteCompactionLifecycleTest, WaitsForRemoteCoordinators) {
   });
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
+    EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout,
                                    [&] { return waiting || done; }));
     EXPECT_TRUE(waiting);
     EXPECT_FALSE(done);
@@ -5417,7 +6035,7 @@ class RemoteCompactionRetryTest : public DedicatedCompactionPoolTest,
       schedule();
       {
         std::unique_lock<std::mutex> lock(mutex);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+        ASSERT_TRUE(cv.wait_for(lock, kProgressTimeout, [&] {
           return backoffs >= expected_coordinators;
         }));
       }
@@ -5576,8 +6194,7 @@ TEST_F(DedicatedCompactionPoolTest, MultipleDBsShareRemotePoolAndLifetime) {
   });
   {
     std::unique_lock<std::mutex> lock(mutex);
-    EXPECT_TRUE(
-        cv.wait_for(lock, std::chrono::seconds(10), [&] { return closed; }));
+    EXPECT_TRUE(cv.wait_for(lock, kProgressTimeout, [&] { return closed; }));
   }
   other_service->Release();
   close.join();
@@ -5821,11 +6438,11 @@ TEST_P(CoordinatorSubmissionFailureTest,
       &schedule, Env::Priority::HIGH);
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                   [&] { return finished; }));
+    EXPECT_TRUE(
+        local_cv_.wait_for(lock, kProgressTimeout, [&] { return finished; }));
   }
   WaitForCompactOptions wait;
-  wait.timeout = std::chrono::seconds(10);
+  wait.timeout = kProgressTimeout;
   EXPECT_TRUE(db_->WaitForCompact(wait).IsAborted());
   WaitForRemotePoolIdle();
   EXPECT_EQ(LocalScheduled(), 0);
@@ -5894,7 +6511,7 @@ TEST_P(CoordinatorSubmissionModeTest,
   SyncPoint::GetInstance()->EnableProcessing();
   ASSERT_OK(dbfull()->EnableAutoCompaction({handles_[0]}));
   WaitForCompactOptions wait;
-  wait.timeout = std::chrono::seconds(10);
+  wait.timeout = kProgressTimeout;
   EXPECT_TRUE(db_->WaitForCompact(wait).IsAborted());
   ASSERT_OK(db_->PauseBackgroundWork());
   WaitForRemotePoolIdle();
@@ -5938,8 +6555,8 @@ TEST_P(ShortcutCompactionGateTest, CallbacksPreserveSubmittedMode) {
   EXPECT_OK(dbfull()->EnableAutoCompaction({handles_[0]}));
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                   [&] { return started; }));
+    EXPECT_TRUE(
+        local_cv_.wait_for(lock, kProgressTimeout, [&] { return started; }));
   }
   EXPECT_OK(db_->SetDBOptions(
       {{"use_separate_remote_compaction_pool", gate ? "false" : "true"}}));
@@ -6001,7 +6618,7 @@ TEST_F(DedicatedCompactionPoolTest, FifoCopiesShareLocalWorkersAcrossDBs) {
   EXPECT_OK(second->EnableAutoCompaction({second->DefaultColumnFamily()}));
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+    EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout, [&] {
       return scheduled == 2 && copies_started == 1;
     }));
     EXPECT_EQ(copies_started, 1);
@@ -6015,7 +6632,7 @@ TEST_F(DedicatedCompactionPoolTest, FifoCopiesShareLocalWorkersAcrossDBs) {
   }
   EXPECT_OK(dbfull()->TEST_WaitForCompact());
   WaitForCompactOptions wait;
-  wait.timeout = std::chrono::seconds(10);
+  wait.timeout = kProgressTimeout;
   EXPECT_OK(second->WaitForCompact(wait));
   EXPECT_EQ(copies_started, 2);
   listener->Verify(2);
@@ -6048,8 +6665,8 @@ TEST_F(DedicatedCompactionPoolTest, AbortQueuedFifoCopyReleasesLocalCredit) {
   EXPECT_OK(dbfull()->EnableAutoCompaction({handles_[0]}));
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                   [&] { return scheduled; }));
+    EXPECT_TRUE(
+        local_cv_.wait_for(lock, kProgressTimeout, [&] { return scheduled; }));
   }
   db_->AbortCompactions(handles_[0]);
   WaitForRemotePoolIdle();
@@ -6107,8 +6724,8 @@ TEST_P(DedicatedCompactionSubmissionExceptionTest,
   });
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                   [&] { return draining; }));
+    EXPECT_TRUE(
+        local_cv_.wait_for(lock, kProgressTimeout, [&] { return draining; }));
     if (failed_sibling > 1) {
       EXPECT_FALSE(manual_done);
     }
@@ -6119,7 +6736,7 @@ TEST_P(DedicatedCompactionSubmissionExceptionTest,
   service_->Release();
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
+    EXPECT_TRUE(local_cv_.wait_for(lock, kProgressTimeout,
                                    [&] { return manual_done; }));
   }
   manual.join();
@@ -6254,8 +6871,7 @@ TEST_P(DedicatedCompactionFallbackTest, CompactFilesFromLowWorker) {
       &compact, Env::Priority::LOW);
   {
     std::unique_lock<std::mutex> lock(mutex);
-    EXPECT_TRUE(
-        cv.wait_for(lock, std::chrono::seconds(10), [&] { return done; }));
+    EXPECT_TRUE(cv.wait_for(lock, kProgressTimeout, [&] { return done; }));
   }
   // Allow cleanup to complete if a regression queues work behind the caller.
   env_->SetBackgroundThreads(2, Env::Priority::LOW);
@@ -6341,8 +6957,8 @@ TEST_P(DedicatedCompactionFallbackTest,
   });
   {
     std::unique_lock<std::mutex> lock(local_mutex_);
-    EXPECT_TRUE(local_cv_.wait_for(lock, std::chrono::seconds(10),
-                                   [&] { return flushed; }));
+    EXPECT_TRUE(
+        local_cv_.wait_for(lock, kProgressTimeout, [&] { return flushed; }));
     EXPECT_EQ(local_finished_, 0);
   }
   env_->SetBackgroundThreads(high_threads, Env::Priority::HIGH);
@@ -8946,6 +9562,51 @@ TEST_F(ResumableCompactionServiceTest,
   run_compaction(/*supports_per_key_placement=*/true,
                  &per_key_placement_persisted_progress);
   EXPECT_EQ(per_key_placement_persisted_progress, 0);
+}
+
+TEST_F(ResumableCompactionServiceTest,
+       PerKeyPlacementResumesWithoutProximalLevelOutput) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Compact L0 straight into the last level, which per-key placement needs.
+  options.num_levels = 3;
+  options.level_compaction_dynamic_level_bytes = true;
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  auto resume_cs = std::make_shared<ResumableCompactionService>(
+      dbname_, options, statistics,
+      ResumableCompactionService::TestScenario::kCancelThenResume,
+      /*output_file_key_interval=*/1);
+  resume_cs->SetCancelAtKey("c", kMaxSequenceNumber);
+  options.compaction_service = resume_cs;
+
+  DestroyAndReopen(options);
+  for (const char* const key : {"a", "b", "c", "d"}) {
+    ASSERT_OK(Put(key, std::string(100, key[0])));
+  }
+  ASSERT_OK(Flush());
+
+  // Per-key placement without a preclude threshold sends every key to the last
+  // level, so the saved progress has no proximal level output files.
+  SyncPoint::GetInstance()->SetCallBack(
+      "Compaction::SupportsPerKeyPlacement:Enabled",
+      [&](void* arg) { *static_cast<bool*>(arg) = true; });
+  std::atomic<size_t> persisted_progress{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PersistSubcompactionProgress:Complete",
+      [&](void*) { ++persisted_progress; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
+
+  EXPECT_GT(persisted_progress.load(), 0);
+  EXPECT_GT(statistics->getTickerCount(REMOTE_COMPACT_RESUMED_BYTES), 0);
+  for (const char* const key : {"a", "b", "c", "d"}) {
+    EXPECT_EQ(Get(key), std::string(100, key[0]));
+  }
 }
 
 TEST_F(ResumableCompactionServiceTest,

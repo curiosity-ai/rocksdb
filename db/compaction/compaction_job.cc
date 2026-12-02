@@ -23,6 +23,7 @@
 #include "db/blob/blob_counting_iterator.h"
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_builder.h"
+#include "db/blob/missing_blob_repair_iterator.h"
 #include "db/builder.h"
 #include "db/compaction/clipping_iterator.h"
 #include "db/compaction/compaction_state.h"
@@ -1531,8 +1532,8 @@ void CompactionJob::NotifyOnSubcompactionBegin(
   SubcompactionJobInfo info{};
   sub_compact->BuildSubcompactionJobInfo(info);
   info.job_id = static_cast<int>(job_id_);
-  info.use_separate_remote_compaction_pool =
-      compact_->compaction->use_separate_remote_compaction_pool();
+  info.separate_remote_compaction_pool_selected =
+      compact_->compaction->separate_remote_compaction_pool_selected();
   info.thread_id = env_->GetThreadID();
 
   for (const auto& listener : db_options_.listeners) {
@@ -1558,8 +1559,8 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
   SubcompactionJobInfo info{};
   sub_compact->BuildSubcompactionJobInfo(info);
   info.job_id = static_cast<int>(job_id_);
-  info.use_separate_remote_compaction_pool =
-      compact_->compaction->use_separate_remote_compaction_pool();
+  info.separate_remote_compaction_pool_selected =
+      compact_->compaction->separate_remote_compaction_pool_selected();
   info.thread_id = env_->GetThreadID();
 
   for (const auto& listener : db_options_.listeners) {
@@ -1568,9 +1569,41 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
 }
 
 bool CompactionJob::ShouldUseLocalCompaction(SubcompactionState* sub_compact) {
+  if (sub_compact->compaction->skip_missing_blob_files()) {
+    // Remote workers do not receive this flag and reconstruct their input
+    // Version from the MANIFEST. Result validation rejects garbage updates for
+    // blob files absent from the primary's input Version. Keep repair local
+    // until the service supports this policy.
+    sub_compact->compaction_job_stats.is_remote_compaction = false;
+    return true;
+  }
   if (db_options_.compaction_service) {
+    const ImmutableCFOptions& options =
+        sub_compact->compaction->column_family_data()->ioptions();
+    const CompactionFilterFactory* factory = nullptr;
+    if (options.compaction_filter == nullptr &&
+        options.compaction_filter_factory &&
+        options.compaction_filter_factory->ShouldFilterTableFileCreation(
+            TableFileCreationReason::kCompaction)) {
+      factory = options.compaction_filter_factory.get();
+    }
+    CompactionFilter::MergeOrder order;
+    Status s = GetCompactionFilterMergeOrder(
+        options.compaction_filter, factory,
+        TableFileCreationReason::kCompaction, &order);
+    if (!s.ok()) {
+      sub_compact->status = s;
+      return false;
+    }
+    if (order == CompactionFilter::MergeOrder::kMergeBeforeFilter &&
+        !db_options_.compaction_service->SupportsMergeBeforeFilter()) {
+      TEST_SYNC_POINT(
+          "CompactionJob::ShouldUseLocalCompaction:MergeBeforeFilterLocal");
+      sub_compact->compaction_job_stats.is_remote_compaction = false;
+      return true;
+    }
     CompactionServiceJobStatus comp_status =
-        ProcessKeyValueCompactionWithCompactionService(sub_compact);
+        ProcessKeyValueCompactionWithCompactionService(sub_compact, order);
     if (comp_status != CompactionServiceJobStatus::kUseLocal) {
       return false;
     }
@@ -1602,7 +1635,8 @@ Status CompactionJob::SetupAndValidateCompactionFilter(
     SubcompactionState* sub_compact,
     const CompactionFilter* configured_compaction_filter,
     const CompactionFilter*& compaction_filter,
-    std::unique_ptr<CompactionFilter>& compaction_filter_from_factory) {
+    std::unique_ptr<CompactionFilter>& compaction_filter_from_factory,
+    CompactionFilter::MergeOrder& merge_order) {
   compaction_filter = configured_compaction_filter;
 
   if (compaction_filter == nullptr) {
@@ -1611,13 +1645,40 @@ Status CompactionJob::SetupAndValidateCompactionFilter(
     compaction_filter = compaction_filter_from_factory.get();
   }
 
+  const CompactionFilterFactory* factory =
+      configured_compaction_filter == nullptr
+          ? sub_compact->compaction->column_family_data()
+                ->ioptions()
+                .compaction_filter_factory.get()
+          : nullptr;
+  Status s = GetCompactionFilterMergeOrder(compaction_filter, factory,
+                                           TableFileCreationReason::kCompaction,
+                                           &merge_order);
+  if (!s.ok()) {
+    return s;
+  }
+  if (compaction_filter == nullptr) {
+    merge_order = CompactionFilter::MergeOrder::kFilterBeforeMerge;
+  }
+  if (compaction_filter &&
+      merge_order == CompactionFilter::MergeOrder::kMergeBeforeFilter &&
+      (job_context_->snapshot_checker != nullptr ||
+       sub_compact->compaction->column_family_data()
+               ->user_comparator()
+               ->timestamp_size() != 0 ||
+       compaction_filter->IsStackedBlobDbInternalCompactionFilter())) {
+    return Status::NotSupported(
+        "Merge-before-filter does not support SnapshotChecker, timestamps, "
+        "or stacked BlobDB");
+  }
+
   if (compaction_filter != nullptr && !compaction_filter->IgnoreSnapshots()) {
     return Status::NotSupported(
         "CompactionFilter::IgnoreSnapshots() = false is not supported "
         "anymore.");
   }
 
-  return Status::OK();
+  return ValidateCompactionFilterMergeOrder(compaction_filter, merge_order);
 }
 
 void CompactionJob::InitializeReadOptionsAndBoundaries(
@@ -1723,7 +1784,8 @@ InternalIterator* CompactionJob::CreateInputIterator(
     input = iterators.clip.get();
   }
 
-  if (sub_compact->compaction->DoesInputReferenceBlobFiles()) {
+  if (sub_compact->compaction->DoesInputReferenceBlobFiles() ||
+      sub_compact->compaction->skip_missing_blob_files()) {
     BlobGarbageMeter* meter = sub_compact->Current().GetBlobGarbageMeter();
     if (meter == nullptr) {
       meter = sub_compact->Current().CreateBlobGarbageMeter();
@@ -1737,6 +1799,12 @@ InternalIterator* CompactionJob::CreateInputIterator(
     iterators.trim_history_iter = std::make_unique<HistoryTrimmingIterator>(
         input, cfd->user_comparator(), trim_ts_);
     input = iterators.trim_history_iter.get();
+  }
+
+  if (sub_compact->compaction->skip_missing_blob_files()) {
+    iterators.missing_blob_repair = std::make_unique<MissingBlobRepairIterator>(
+        input, sub_compact->compaction->input_version()->storage_info(), ts_sz);
+    input = iterators.missing_blob_repair.get();
   }
 
   return input;
@@ -1786,8 +1854,9 @@ std::unique_ptr<CompactionIterator> CompactionJob::CreateCompactionIterator(
       env_, ShouldReportDetailedTime(env_, stats_), sub_compact->RangeDelAgg(),
       blob_file_builder.get(), db_options_.allow_data_in_errors,
       db_options_.enforce_single_del_contracts, manual_compaction_canceled_,
-      sub_compact->compaction
-          ->DoesInputReferenceBlobFiles() /* must_count_input_entries */,
+      sub_compact->compaction->DoesInputReferenceBlobFiles() ||
+          sub_compact->compaction
+              ->skip_missing_blob_files() /* must_count_input_entries */,
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_seqno_after_,
       nullptr /* input_version */, Env::IOActivity::kCompaction,
@@ -2128,9 +2197,10 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
   const CompactionFilter* compaction_filter;
   std::unique_ptr<CompactionFilter> compaction_filter_from_factory = nullptr;
+  CompactionFilter::MergeOrder merge_order;
   Status filter_status = SetupAndValidateCompactionFilter(
       sub_compact, cfd->ioptions().compaction_filter, compaction_filter,
-      compaction_filter_from_factory);
+      compaction_filter_from_factory, merge_order);
   if (!filter_status.ok()) {
     sub_compact->status = filter_status;
     return;
@@ -2162,7 +2232,7 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
 
   MergeHelper merge(
       env_, cfd->user_comparator(), cfd->ioptions().merge_operator.get(),
-      compaction_filter, db_options_.info_log.get(),
+      compaction_filter, merge_order, db_options_.info_log.get(),
       false /* internal key corruption is expected */,
       job_context_->GetLatestSnapshotSequence(), job_context_->snapshot_checker,
       compact_->compaction->level(), db_options_.stats);
@@ -2172,6 +2242,7 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
       CreateCompactionIterator(sub_compact, cfd, input_iter, compaction_filter,
                                merge, blob_file_builder, write_options);
   assert(c_iter);
+  c_iter->SetMissingBlobRepairIterator(iterators.missing_blob_repair.get());
   const bool defer_blob_output_preparation =
       compaction_progress_writer_ != nullptr &&
       !sub_compact->compaction->SupportsPerKeyPlacement() &&
@@ -2666,6 +2737,7 @@ Status CompactionJob::InstallCompactionResults(bool* compaction_released) {
   }
 
   std::unordered_map<uint64_t, BlobGarbageMeter::BlobStats> blob_total_garbage;
+  uint64_t skipped_missing_blob_flows = 0;
   for (const auto& sub_compact : compact_->sub_compact_states) {
     if (sub_compact.Current().GetBlobGarbageMeter()) {
       const auto& flows = sub_compact.Current().GetBlobGarbageMeter()->flows();
@@ -2679,6 +2751,12 @@ Status CompactionJob::InstallCompactionResults(bool* compaction_released) {
           const std::unordered_map<uint64_t, BlobFileState>::const_iterator
               blob_file = blob_files.find(blob_file_number);
           if (blob_file == blob_files.end()) {
+            if (compaction->skip_missing_blob_files() &&
+                blob_file_number != kInvalidBlobFileNumber &&
+                !storage_info->GetBlobFileMetaData(blob_file_number)) {
+              ++skipped_missing_blob_flows;
+              continue;
+            }
             return Status::Corruption(
                 "Compaction produced garbage for an unknown blob file");
           }
@@ -2707,6 +2785,15 @@ Status CompactionJob::InstallCompactionResults(bool* compaction_released) {
         }
       }
     }
+  }
+
+  if (skipped_missing_blob_flows != 0) {
+    ROCKS_LOG_BUFFER(
+        log_buffer_,
+        "[%s] [JOB %d] Repair omitted %" PRIu64
+        " garbage flows for blob files absent from the input Version",
+        compaction->column_family_data()->GetName().c_str(), job_id_,
+        skipped_missing_blob_flows);
   }
 
   // Add compaction inputs and outputs only after all blob metadata has been
@@ -2883,6 +2970,9 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
                              sub_compact->compaction->output_path_id(), 0);
     meta.oldest_ancestor_time = oldest_ancestor_time;
     meta.file_creation_time = current_time;
+    meta.db_ownership_start_time = current_time;
+    meta.data_file_provenance =
+        DataFileProvenanceForOrigin(DataFileProvenance::Origin::kCompaction);
     meta.epoch_number = epoch_number;
     meta.temperature = temperature;
     assert(!db_id_.empty());
@@ -2937,7 +3027,7 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
       sub_compact->compaction->output_compression_opts(), cfd->GetID(),
       cfd->GetName(), sub_compact->compaction->output_level(), newest_key_time,
       bottommost_level_, TableFileCreationReason::kCompaction,
-      0 /* oldest_key_time */, current_time, db_id_, db_session_id_,
+      0 /* oldest_key_time */, db_id_, db_session_id_,
       sub_compact->compaction->max_output_file_size(), file_number,
       proximal_after_seqno_ /*last_level_inclusive_max_seqno_threshold*/,
       dbname_ /*db_name*/, IsRemoteCompaction() /*is_remote_compaction*/);
@@ -3325,10 +3415,9 @@ Status CompactionJob::ReadOutputFilesTableProperties(
     std::vector<std::shared_ptr<const TableProperties>>&
         output_files_table_properties,
     bool is_proximal_level) {
-  assert(!output_files.empty());
-
-  static const char* level_type =
-      is_proximal_level ? "proximal output" : "output";
+  // `output_files` can be empty: with per-key placement, one of the two output
+  // levels may have no output file yet when the progress was saved.
+  const char* level_type = is_proximal_level ? "proximal output" : "output";
 
   output_files_table_properties.reserve(output_files.size());
 
@@ -3503,14 +3592,15 @@ Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
     // TODO(hx235): investigate if we can skip reading properties to save read
     // IO
     s = ReadOutputFilesTableProperties(output_files, read_options,
-                                       output_files_table_properties);
+                                       output_files_table_properties,
+                                       is_proximal_level);
     if (!s.ok()) {
       ROCKS_LOG_ERROR(
           db_options_.info_log,
-          "[%s] [JOB %d] Failed to read table properties for %s output level"
-          "files "
-          "during resume: %s.",
-          cfd->GetName().c_str(), job_id_, is_proximal_level ? "proximal" : "",
+          "[%s] [JOB %d] Failed to read table properties for %s level output "
+          "files during resume: %s.",
+          cfd->GetName().c_str(), job_id_,
+          is_proximal_level ? "proximal output" : "output",
           s.ToString().c_str());
       return Status::Corruption(
           "Not able to resume due to table property reading error " +

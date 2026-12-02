@@ -770,15 +770,21 @@ DEFINE_bool(use_trie_index, false,
             "Use trie-based user defined index (UDI) for SST files. "
             "Compatible with all operation types (Put, Delete, Merge, etc.) "
             "and all iteration directions (forward and reverse). "
-            "Combined with use_udi_as_primary_index to control whether the "
-            "UDI is the primary or secondary index.");
+            "Combined with index_mode to control the UDI role.");
 
-DEFINE_bool(use_udi_as_primary_index, false,
-            "When use_trie_index is enabled, use the UDI as the primary "
-            "index. All reads automatically go through the UDI (both "
-            "the standard index and UDI are always built). When false, "
-            "the UDI is a secondary index and reads require "
-            "ReadOptions::table_index_factory to be set.");
+DEFINE_int32(index_mode,
+             static_cast<int32_t>(
+                 ROCKSDB_NAMESPACE::BlockBasedTableOptions().index_mode),
+             "BlockBasedTableOptions::index_mode: 0=kStandardOnly, "
+             "1=kStandardDefault, 2=kCustomDefault, 3=kCustomOnly, "
+             "4=kStandardRequired. Values 2-4 require use_trie_index.");
+
+DEFINE_int32(read_index, -1,
+             "Per-read index selection (ReadOptions::read_index). -1=auto "
+             "(kPreferCustom when use_trie_index=1 and the custom index is "
+             "secondary, kDefault otherwise), 0=kDefault, 1=kBuiltin, "
+             "2=kPreferCustom. A value above 0 requires use_trie_index; "
+             "kBuiltin is incompatible with index_mode=3 (kCustomOnly).");
 
 DEFINE_bool(use_full_external_table, false,
             "Use the simple full external table test factory.");
@@ -1014,6 +1020,12 @@ DEFINE_int32(compact_files_one_in, 0,
 DEFINE_int32(compact_range_one_in, 0,
              "If non-zero, then CompactRange() will be called once for every N "
              "operations on average.  0 indicates CompactRange() is disabled.");
+
+DEFINE_bool(
+    compact_range_skip_missing_blob_files, false,
+    "Enable missing blob reference repair in explicit CompactRange calls. "
+    "This deliberately deletes unavailable values whose external blob files "
+    "are absent from the input Version; FIFO compaction is unsupported.");
 
 DEFINE_int32(promote_l0_one_in, 0,
              "If non-zero, then PromoteL0() will be called once for every N "
@@ -1425,6 +1437,21 @@ DEFINE_bool(skip_verifydb, false,
 DEFINE_bool(enable_compaction_filter, false,
             "If true, configures a compaction filter that returns a kRemove "
             "decision for deleted keys.");
+
+DEFINE_bool(merge_before_compaction_filter, false,
+            "Make the compaction filter declare merge-before-filter order. "
+            "Requires enable_compaction_filter. Its decisions never change "
+            "what a reader sees.");
+
+DEFINE_uint32(merge_before_filter_change_one_in, 0,
+              "With merge_before_compaction_filter, return kChangeValue with "
+              "the same bytes for about 1 in N records. 0 disables it.");
+
+DEFINE_bool(merge_before_filter_remove_deleted, false,
+            "With merge_before_compaction_filter, remove records of keys that "
+            "are deleted in the expected state, and skip them in full "
+            "compactions. Requires the same no-snapshot settings as the "
+            "default-order compaction filter.");
 
 DEFINE_bool(paranoid_file_checks, true,
             "After writing every SST file, reopen it and read all the keys "
