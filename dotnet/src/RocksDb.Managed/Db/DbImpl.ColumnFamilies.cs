@@ -30,6 +30,10 @@ internal sealed partial class DbImpl
         ArgumentNullException.ThrowIfNull(options);
         VerifyNewColumnFamilyOptions?.Invoke(options);
         ColumnFamilyOptions opts = PrepareCfOptions(options);
+        // CreateColumnFamiliesImpl (upstream #15514): also run the table factory checks of DB::Open
+        // (ValidateOptionsByTable on the options as given), so that a column family that could not be reopened is not
+        // created.
+        ValidateTableOptions(options);
         RegisterComparator(opts);
         // Leads synchronously once the DB has synchronous writers (see LeadsSynchronously); an asynchronous call
         // moves to a write wake-up thread first, so that it never blocks its caller.

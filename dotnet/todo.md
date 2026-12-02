@@ -534,3 +534,15 @@ Still open from this round:
 - [ ] ArenaSlabPool trimming under memory pressure (a held 128 MiB content slab: 285 MiB idle RSS against native's 136 MiB)
 - [ ] Not ported: sync_file_range errors (ignored), strict_bytes_per_sync (parsed only); first stats_dump at open; flush_started memory_usage
 - [ ] Mosaik side (reported, not changed): 128 MiB content arena overfills the write buffer manager below ~3 GB available; flush thread dies on non-NoSpace background errors and flushes only the default family; Dispose / iterator errors escape on the managed build; empty-value stream deserializer; tracker version key can go backwards; MigrateDatabases vs the tracker family; overridden low-resource file-opening threads; database-wide properties summed per family
+
+## Upstream v11.14.0 catch-up (2026-12-02)
+
+Table layer (docs/validation.md "Upstream 11.14.0 catch-up: table layer (ee13e2a64..v11.14.0)"):
+
+- [x] ea5db0c14 (#15556): BlockBuilder limits the fv8 common prefix to each user key; the managed reader already compares full keys in affected blocks; detection ported (DEBUG test hooks); db_etc3_test CommonKeyPrefix* ported; affected blocks written by native 11.12 read correctly (compat)
+- [x] 8437f701c (#15589): partitioned prefix filter MultiGet with out-of-domain keys (managed was not affected; regression test)
+- [x] 75e965d2a (#15514): CreateColumnFamily runs the table factory validation of DB::Open
+- [x] 78eb4900c (#15586): not applicable (no external or read-only table factories)
+- [x] 8fd33c2fa (#14968): tools and docs only; parallel compression with a custom index is already single-threaded
+- [ ] Optional perf: a prefix-optimized seek for fv8 blocks (strip the target prefix once instead of reconstructing each probed restart key); it would then need the #15556 detection at block load
+- [ ] DBIter does not record NUMBER_OF_RESEEKS_IN_ITERATION
