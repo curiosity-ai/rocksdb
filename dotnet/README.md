@@ -23,7 +23,7 @@ Contents: [Status and compatibility](#status-and-compatibility) |
 
 ## Status and compatibility
 
-The reference implementation is RocksDB **11.14** (`main` in this repository). Native compatibility is tested against
+The reference implementation is RocksDB **11.14.0** (the upstream v11.14.0 release, merged into this repository). Native compatibility is tested against
 the `RocksDB` NuGet package (rocksdb-sharp), which bundles `librocksdb` **11.12**.
 
 "Byte-identical" means that for the same input and options, the managed port writes exactly the bytes native RocksDB

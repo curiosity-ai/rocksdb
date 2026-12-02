@@ -1,6 +1,6 @@
 # Validation of RocksDb.Managed against the C++ sources
 
-Audit of the managed port (`src/RocksDb.Managed`) against the C++ tree in the repository root (RocksDB 11.14, `main`).
+Audit of the managed port (`src/RocksDb.Managed`) against the C++ tree in the repository root (RocksDB 11.14; upstream `main` until 2026-12-02, then the v11.14.0 release -- see the "Upstream 11.14.0 catch-up" sections).
 Each managed file was read side by side with the C++ files it cites. The audit checked:
 
 - on-disk constants, magic numbers, tags and enum values
