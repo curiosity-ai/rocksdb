@@ -244,7 +244,7 @@ internal sealed partial class DbImpl
         EndEvent(sb);
     }
 
-    private static string Json(string s) => "\"" + s.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+    private static string Json(string s) => Logging.JsonWriter.AppendEscaped(new StringBuilder(s.Length + 2), s).ToString();
 
     /// <summary>
     /// The open-time header: version, DB summary, session id and the options of the DB and of every column family
@@ -897,20 +897,13 @@ internal static class EventLogJson
 {
     /// <summary>
     /// JSONWriter's operator&lt;&lt; for a double (logging/event_logger.h: the std::ostream default, i.e. printf "%g":
-    /// six significant digits, trailing zeros dropped, "e-07" style exponents).
+    /// six significant digits, trailing zeros dropped, "e-07" style exponents; non-finite values as null since 11.14).
     /// </summary>
-    public static string FormatDouble(double value) =>
-        value.ToString("G6", System.Globalization.CultureInfo.InvariantCulture).Replace('E', 'e');
+    public static string FormatDouble(double value) => Logging.JsonWriter.FormatDouble(value);
 
-    /// <summary>Appends <paramref name="s"/> as a JSON string: quotes and backslashes escaped (as DbImpl.Json does).</summary>
-    public static StringBuilder AppendJsonString(this StringBuilder sb, string s)
-    {
-        sb.Append('"');
-        foreach (char ch in s)
-        {
-            if (ch is '\\' or '"') sb.Append('\\');
-            sb.Append(ch);
-        }
-        return sb.Append('"');
-    }
+    /// <summary>
+    /// Appends <paramref name="s"/> as a JSON string, escaped like JSONWriter::WriteString (quotes, backslashes and
+    /// control characters).
+    /// </summary>
+    public static StringBuilder AppendJsonString(this StringBuilder sb, string s) => Logging.JsonWriter.AppendEscaped(sb, s);
 }
