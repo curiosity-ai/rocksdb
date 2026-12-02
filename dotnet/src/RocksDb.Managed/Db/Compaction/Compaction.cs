@@ -337,6 +337,13 @@ internal sealed class Compaction
     /// </summary>
     public byte[]? TrimTs { get; set; }
 
+    /// <summary>
+    /// Compaction::skip_missing_blob_files (CompactRangeOptions::skip_missing_blob_files, manual compactions only):
+    /// values referencing blob files absent from the input version are repaired (MissingBlobRepairIterator) instead of
+    /// failing the compaction. Set before the compaction runs.
+    /// </summary>
+    public bool SkipMissingBlobFiles { get; set; }
+
     /// <summary>Compaction::OutputToNonZeroMaxOutputLevel.</summary>
     public static bool OutputToNonZeroMaxOutputLevel(int outputLevel, int maxOutputLevel) => outputLevel > 0 && outputLevel == maxOutputLevel;
 
@@ -492,6 +499,8 @@ internal sealed class Compaction
     /// <summary>Port of Compaction::InputCompressionMatchesOutput.</summary>
     private bool InputCompressionMatchesOutput()
     {
+        // A repair compaction rewrites its inputs.
+        if (SkipMissingBlobFiles) return false;
         int baseLevel = InputStorage.BaseLevel;
         CompressionType t = TableFactory.GetCompressionType(Options, StartLevel, baseLevel,
             StartLevel >= InputStorage.NumNonEmptyLevels - 1, enableCompression: true);

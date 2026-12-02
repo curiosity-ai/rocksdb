@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using RocksDb.Managed.Cache;
 using RocksDb.Managed.Db.Iterators;
@@ -675,6 +676,32 @@ internal sealed class CompactionJob
         foreach (ulong n in garbageOrder) BlobFileGarbages.Add(new BlobFileGarbage(n, garbage[n].Count, garbage[n].Bytes));
     }
 
+    /// <summary>
+    /// InstallCompactionResults: the blob garbage of the subcompaction. A repair omits the flows of blob files absent from
+    /// the input version (the version edit could not apply garbage to them).
+    /// </summary>
+    private void AddBlobGarbage(Blob.BlobGarbageMeter meter)
+    {
+        if (!_c.SkipMissingBlobFiles)
+        {
+            meter.AddGarbageTo(BlobFileGarbages);
+            return;
+        }
+        var all = new List<BlobFileGarbage>();
+        meter.AddGarbageTo(all);
+        int skipped = 0;
+        foreach (BlobFileGarbage g in all)
+        {
+            if (_c.InputStorage.GetBlobFileMetaData(g.BlobFileNumber) is null) skipped++;
+            else BlobFileGarbages.Add(g);
+        }
+        if (skipped != 0)
+        {
+            _db.LogInfo("[" + _cfd.Name + "] [JOB " + JobId.ToString(CultureInfo.InvariantCulture) + "] Repair omitted "
+                        + skipped.ToString(CultureInfo.InvariantCulture) + " garbage flows for blob files absent from the input Version");
+        }
+    }
+
     /// <summary>Blob files written by the compaction (for the version edit).</summary>
     public List<BlobFileAddition> BlobFileAdditions { get; } = new();
 
@@ -865,11 +892,19 @@ internal sealed class CompactionJob
                 _subEnd is null ? null : BoundaryKey(_subEnd, DbFormat.ValueTypeForSeek), _icmp);
         }
         // CompactionJob::ProcessKeyValueCompaction: a BlobCountingIterator measures the blob inflow when the input
-        // references blob files (DoesInputReferenceBlobFiles).
-        if (_c.DoesInputReferenceBlobFiles())
+        // references blob files (DoesInputReferenceBlobFiles), or may reference missing ones (repair).
+        if (_c.DoesInputReferenceBlobFiles() || _c.SkipMissingBlobFiles)
         {
             _blobGarbageMeter = new Blob.BlobGarbageMeter();
             input = new Blob.BlobCountingIterator(input, _blobGarbageMeter);
+        }
+        // CreateInputIterator: skip_missing_blob_files repairs references to blob files absent from the input version
+        // on top of the counted input, so the lost blobs leave the outflow.
+        Blob.MissingBlobRepairIterator? missingBlobRepair = null;
+        if (_c.SkipMissingBlobFiles)
+        {
+            missingBlobRepair = new Blob.MissingBlobRepairIterator(input, _c.InputStorage, _cfd.TimestampSize);
+            input = missingBlobRepair;
         }
         BlobBuilder = _db.CreateBlobFileBuilder(_cfd, _c.OutputLevel, BlobFileCreationReason.Compaction, JobId);
         bool enableGc = _c.EnableBlobGarbageCollection;
@@ -898,6 +933,7 @@ internal sealed class CompactionJob
             SnapshotChecker = SnapshotChecker,
             JobSnapshot = JobSnapshot,
             PreserveSeqnoAfter = _preserveSeqnoAfter,
+            MissingBlobRepair = missingBlobRepair,
         };
         if (merge is not null) merge.BlobProcessor = _blob;
         try
@@ -956,7 +992,7 @@ internal sealed class CompactionJob
                     Stats.BytesWritten += a.TotalBlobBytes + Blob.BlobLogFormat.HeaderSize + Blob.BlobLogFormat.FooterSize;
                 }
             }
-            _blobGarbageMeter?.AddGarbageTo(BlobFileGarbages);
+            if (_blobGarbageMeter is not null) AddBlobGarbage(_blobGarbageMeter);
             VerifyOutputFiles(_lastLevelOutputs);
             if (_proximalOutputs is not null) VerifyOutputFiles(_proximalOutputs);
         }

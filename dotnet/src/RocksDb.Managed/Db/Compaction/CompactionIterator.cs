@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using RocksDb.Managed.Db.Iterators;
+using RocksDb.Managed.Db.Wide;
 using RocksDb.Managed.Util;
 
 namespace RocksDb.Managed.Db;
@@ -159,6 +160,13 @@ internal sealed class CompactionIterator : IDisposable
     /// the first positioning call.
     /// </summary>
     public Blob.CompactionBlobProcessor? BlobProcessor { get; set; }
+
+    /// <summary>
+    /// SetMissingBlobRepairIterator: the repair iterator of the input when the compaction runs with
+    /// CompactRangeOptions.SkipMissingBlobFiles (it must be part of the input chain), else null. Set before the first
+    /// positioning call.
+    /// </summary>
+    public Blob.MissingBlobRepairIterator? MissingBlobRepair { get; init; }
 
     /// <param name="input">Merged input, positioned by <see cref="SeekToFirst"/>.</param>
     /// <param name="icmp">Internal key comparator.</param>
@@ -688,6 +696,17 @@ internal sealed class CompactionIterator : IDisposable
     }
 
     /// <summary>
+    /// Port of DeletionIsObsolete: the current entry is a GC-eligible deletion in the earliest snapshot whose key does
+    /// not exist beyond the output level, so it can be dropped.
+    /// </summary>
+    private bool DeletionIsObsolete() =>
+        _compaction is not null
+        && (_ikeyType == EntryType.Deletion || (_ikeyType == EntryType.DeletionWithTimestamp && _cmpWithHistoryTsLow < 0))
+        && !_compaction.Options.AllowIngestBehind
+        && DefinitelyInSnapshot(_ikeySequence, _earliestSnapshot)
+        && _compaction.KeyNotExistsBeyondOutputLevel(_currentKey.UserKey, _levelPtrs);
+
+    /// <summary>
     /// Port of ProcessDeletion: the obsolete-deletion and bottommost-deletion branches of NextFromInput, shared with
     /// merge-before-filter results removed by the filter. Returns false when the current entry is not such a deletion
     /// (it is then output as is). <paramref name="inputAlreadyAdvanced"/>: the input is already past the entry.
@@ -695,10 +714,7 @@ internal sealed class CompactionIterator : IDisposable
     private bool ProcessDeletion(ulong prevSnapshot, bool inputAlreadyAdvanced)
     {
         bool gcEligibleDeletion = _ikeyType == EntryType.Deletion || (_ikeyType == EntryType.DeletionWithTimestamp && _cmpWithHistoryTsLow < 0);
-        if (_compaction is not null && gcEligibleDeletion
-            && !_compaction.Options.AllowIngestBehind
-            && DefinitelyInSnapshot(_ikeySequence, _earliestSnapshot)
-            && _compaction.KeyNotExistsBeyondOutputLevel(_currentKey.UserKey, _levelPtrs))
+        if (DeletionIsObsolete())
         {
             // For this user key: (1) there is no data in higher levels, (2) data in lower levels will have larger
             // sequence numbers, (3) data in layers being compacted here with smaller sequence numbers will be dropped
@@ -969,7 +985,23 @@ internal sealed class CompactionIterator : IDisposable
         _input.Next();
         if (InputHasSameUserKey(out ulong nextSeq, out EntryType nextType))
         {
-            if (_lastKeySeqZeroed)
+            if (MissingBlobRepair is { IsRepairDeletion: true })
+            {
+                // The value the SingleDelete matched was lost with its blob file and is now a deletion: the
+                // SingleDelete becomes a deletion too (upstream #15538).
+                _ikeyType = _tsSize == 0 ? EntryType.Deletion : EntryType.DeletionWithTimestamp;
+                _currentKey.UpdateInternalKey(_ikeySequence, _ikeyType);
+                if (DeletionIsObsolete())
+                {
+                    Stats.NumRecordDropObsolete++;
+                    if (!_bottommostLevel) Stats.NumOptimizedDelDropObsolete++;
+                }
+                else
+                {
+                    _valid = true;
+                }
+            }
+            else if (_lastKeySeqZeroed)
             {
                 // Drop SD and the next key since they are both in the last snapshot (since last key has seqno zeroed).
                 Stats.NumRecordDropHidden++;
@@ -1116,13 +1148,49 @@ internal sealed class CompactionIterator : IDisposable
             else
             {
                 if (FullHistoryTsLow is null || _cmpWithHistoryTsLow >= 0) return;
-                // For UDT, the seqno and timestamp are zeroed together: the timestamp-based history of the key is collapsed.
-                ZeroTimestampOfCurrentKey();
+                // External blob records include the timestamp in their stored user key (BlobLogRecord key check): such
+                // an output keeps its timestamp and only the sequence number is zeroed (upstream #15538).
+                if (OutputHasExternalBlobReferences())
+                {
+                    _currentKey.UpdateInternalKey(0, _ikeyType);
+                }
+                else
+                {
+                    // For UDT, the seqno and timestamp are zeroed together: the timestamp-based history of the key is
+                    // collapsed.
+                    ZeroTimestampOfCurrentKey();
+                }
             }
             _ikeySequence = 0;
             _lastKeySeqZeroed = true;
         }
     }
+
+    /// <summary>
+    /// Port of OutputHasExternalBlobReferences: the output value is a blob index or an entity with a blob-backed column
+    /// that references a blob file (not inlined, not same-file). Corruption on a malformed index or entity.
+    /// </summary>
+    private bool OutputHasExternalBlobReferences()
+    {
+        if (_ikeyType == EntryType.BlobIndex)
+        {
+            Blob.BlobIndex index = Blob.BlobIndex.Decode(Value);
+            return !index.IsInlined && !index.IsSameFile;
+        }
+        if (_ikeyType != EntryType.WideColumnEntity) return false;
+        ReadOnlySpan<byte> entity = Value;
+        if (!WideColumnSerialization.HasBlobColumns(entity)) return false;
+        List<WideColumnSlot> slots = _externalRefSlots ??= new List<WideColumnSlot>();
+        WideColumnSerialization.GetBlobColumnIndexes(entity, slots);
+        foreach (WideColumnSlot s in slots)
+        {
+            Blob.BlobIndex index = Blob.BlobIndex.Decode(entity.Slice(s.ValueOffset, s.ValueLength));
+            if (!index.IsInlined && !index.IsSameFile) return true;
+        }
+        return false;
+    }
+
+    private List<WideColumnSlot>? _externalRefSlots;
 
     /// <summary>current_key_.UpdateInternalKey(0, type, &amp;kTsMin).</summary>
     private void ZeroTimestampOfCurrentKey()
