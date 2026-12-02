@@ -283,9 +283,12 @@ public sealed class BlockBuilder : IDisposable
 
         if (_useCommonPrefix)
         {
-            // Track the running common user-key prefix (BlockBuilder::AddWithLastKeyImpl). A non-restart key sharing
-            // >= prefix bytes with its predecessor still starts with the whole prefix, so the prefix only shrinks to
-            // `shared`; restart entries (shared forced to 0) are rechecked with a real comparison.
+            // Track the running common user-key prefix (BlockBuilder::AddWithLastKeyImpl). A non-restart key shares
+            // exactly its first `shared` bytes with its predecessor, so the new prefix length is
+            // min(prefix, shared, user key length). `shared` counts internal key bytes, so it can extend past a user
+            // key into its footer when the comparator orders a user key after longer user keys that extend it
+            // (ReverseBytewiseComparator; RocksDB 11.10 through 11.13 did not limit it, upstream #15556). Restart
+            // entries (shared forced to 0) are rechecked with a real comparison.
             System.Diagnostics.Debug.Assert(!skipDeltaEncoding);
             ReadOnlySpan<byte> uk = _isUserKey ? key : key[..^Db.DbFormat.InternalKeyFooterSize];
             if (bufferSize == 0)
@@ -299,9 +302,14 @@ public sealed class BlockBuilder : IDisposable
                 int common = _firstKeyPrefix!.WrittenSpan[.._prefixLength].CommonPrefixLength(uk);
                 if (common < _prefixLength) _prefixLength = common;
             }
-            else if (shared < _prefixLength)
+            else
             {
-                _prefixLength = shared;
+                int ukSize = uk.Length;
+                // Tests: int.MaxValue restores the pre-11.14 prefix computation (writes blocks whose prefix can extend
+                // past a user key).
+                Db.TestHooks.InvokeInt("BlockBuilder::AddWithLastKeyImpl:CommonPrefixUserKeySize", ref ukSize);
+                int limit = Math.Min(shared, ukSize);
+                if (limit < _prefixLength) _prefixLength = limit;
             }
         }
 

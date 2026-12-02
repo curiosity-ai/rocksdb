@@ -12,6 +12,11 @@ namespace RocksDb.Managed.Db;
 /// </summary>
 internal sealed class CompactionServiceInput
 {
+    /// <summary>
+    /// merge_before_filter (#15517): requests merge-before-filter. Old workers ignore this field and return no applied-order
+    /// acknowledgment, so the primary falls back to local compaction before importing their output.
+    /// </summary>
+    public bool MergeBeforeFilter;
     public string CfName = "";
     /// <summary>Snapshot sequence numbers, strictly increasing.</summary>
     public List<ulong> Snapshots = new();
@@ -87,6 +92,9 @@ internal sealed class RemoteCompactionLevelStats
 /// <summary>The worker's answer (rocksdb::CompactionServiceResult). Serialized by <see cref="CompactionServiceFormat"/>.</summary>
 internal sealed class CompactionServiceResult
 {
+    /// <summary>kCompactionServiceMergeBeforeFilterVersion.</summary>
+    public const ulong MergeBeforeFilterVersionCurrent = 1;
+
     public StatusCode StatusCode;
     public StatusSubCode StatusSubCode;
     public byte StatusSeverity;
@@ -97,6 +105,10 @@ internal sealed class CompactionServiceResult
     public List<byte[]> BlobFileGarbages = new();
     public ulong BlobCompactionVersion;
     public ulong BlobGcCutoffVersion;
+    /// <summary>merge_before_filter_version: nonzero only after the worker validated its filter's merge-before-filter order.</summary>
+    public ulong MergeBeforeFilterVersion;
+    /// <summary>merge_order_mismatch: the worker declined an order mismatch before processing input records.</summary>
+    public bool MergeOrderMismatch;
     public int OutputLevel;
     public string OutputPath = "";
     public ulong BytesRead;
@@ -183,6 +195,7 @@ internal static class CompactionServiceFormat
     public static byte[] Write(CompactionServiceInput i)
     {
         var w = new Writer()
+            .Bool("merge_before_filter", i.MergeBeforeFilter)
             .Str("cf_name", i.CfName)
             .Raw("snapshots", Vector(ToStrings(i.Snapshots)))
             .Raw("input_files", Vector(HexStrings(i.InputFiles)))
@@ -223,6 +236,8 @@ internal static class CompactionServiceFormat
             .Bool("has_proximal_level_output", r.HasProximalLevelOutput)
             .Raw("proximal_level_stats", Struct(LevelStats(r.ProximalLevelStats)));
         var w = new Writer()
+            .U64("merge_before_filter_version", r.MergeBeforeFilterVersion)
+            .Bool("merge_order_mismatch", r.MergeOrderMismatch)
             .Raw("status", Struct(status))
             .Raw("output_files", Vector(files))
             .Raw("blob_file_additions", Vector(additions))
@@ -371,6 +386,7 @@ internal static class CompactionServiceFormat
         Dictionary<string, string> m = ToMap(Body(data, "CompactionServiceInput"));
         var i = new CompactionServiceInput
         {
+            MergeBeforeFilter = GetBool(m, "merge_before_filter"),
             CfName = GetStr(m, "cf_name"),
             Snapshots = GetVector(m, "snapshots", static s => ParseU64("snapshots", s)),
             InputFiles = GetVector(m, "input_files", static s => Encoding.UTF8.GetString(DecodeHex("input_files", s))),
@@ -413,17 +429,32 @@ internal static class CompactionServiceFormat
         var r = new CompactionServiceResult();
         if (m.TryGetValue("status", out string? st))
         {
+            // StatusSerializationAdapter: a missing field keeps its Status::OK() value; a value outside its enum (a
+            // damaged result or a newer writer) fails the parse, which the primary handles like any other parse error
+            // (#15562: the Status constructor and ToString() assume in-range values).
             Dictionary<string, string> sm = ToMap(st);
-            r.StatusCode = (StatusCode)ParseU8("code", StripOuterBraces(sm.GetValueOrDefault("code", "0")));
-            r.StatusSubCode = (StatusSubCode)ParseU8("subcode", StripOuterBraces(sm.GetValueOrDefault("subcode", "0")));
-            r.StatusSeverity = ParseU8("severity", StripOuterBraces(sm.GetValueOrDefault("severity", "0")));
-            r.StatusMessage = GetStr(sm, "message");
+            byte code = ParseU8("code", StripOuterBraces(sm.GetValueOrDefault("code", "0")));
+            byte subcode = ParseU8("subcode", StripOuterBraces(sm.GetValueOrDefault("subcode", "0")));
+            byte severity = ParseU8("severity", StripOuterBraces(sm.GetValueOrDefault("severity", "0")));
+            string message = GetStr(sm, "message");
+            if (code > (byte)StatusCode.ColumnFamilyDropped || subcode > (byte)StatusSubCode.CompactionAborted
+                || severity > (byte)ErrorSeverity.UnrecoverableError)
+            {
+                ThrowHelper.InvalidArgument("CompactionServiceResult has an out-of-range status: code=" + code.ToString(CultureInfo.InvariantCulture)
+                    + ", subcode=" + subcode.ToString(CultureInfo.InvariantCulture) + ", severity=" + severity.ToString(CultureInfo.InvariantCulture));
+            }
+            r.StatusCode = (StatusCode)code;
+            r.StatusSubCode = (StatusSubCode)subcode;
+            r.StatusSeverity = severity;
+            r.StatusMessage = message;
         }
         r.OutputFiles = GetVector(m, "output_files", ParseOutputFile);
         r.BlobFileAdditions = GetVector(m, "blob_file_additions", static s => DecodeHex("blob_file_additions", s));
         r.BlobFileGarbages = GetVector(m, "blob_file_garbages", static s => DecodeHex("blob_file_garbages", s));
         r.BlobCompactionVersion = GetU64(m, "blob_compaction_version");
         r.BlobGcCutoffVersion = GetU64(m, "blob_gc_cutoff_version");
+        r.MergeBeforeFilterVersion = GetU64(m, "merge_before_filter_version");
+        r.MergeOrderMismatch = GetBool(m, "merge_order_mismatch");
         r.OutputLevel = GetI32(m, "output_level");
         r.OutputPath = GetStr(m, "output_path");
         r.BytesRead = GetU64(m, "bytes_read");

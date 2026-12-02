@@ -100,7 +100,7 @@ not compile C++ for tests. Its C# namespace is `RocksDbSharp` — always qualify
 (`RocksDbSharp.RocksDb`) in compat tests and benchmarks to avoid clashing with ours.
 
 The NuGet package tracks the latest RocksDB release (11.12 at the time of writing) while the C++
-tree here is `main` (11.14). On-disk formats are stable across these; if a compat test
+tree here is the upstream v11.14.0 release (merged 2026-12-02). On-disk formats are stable across these; if a compat test
 depends on a feature newer than the package, gate it.
 
 If a format can only be validated with a C++ helper (e.g. `ldb`/`sst_dump`), building that tool

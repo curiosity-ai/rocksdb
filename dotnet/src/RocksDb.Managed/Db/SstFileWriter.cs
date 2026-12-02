@@ -75,6 +75,12 @@ public sealed class SstFileWriter : IDisposable, IAsyncDisposable
         _columnFamilyId = columnFamily?.Id ?? TableProperties.UnknownColumnFamily;
     }
 
+    /// <summary>
+    /// The clock read when a file is finished, for its "rocksdb.file.creation.time" property (upstream: the writer's
+    /// Options::env clock). Tests use it to write files with a given creation time.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
+
     /// <summary>Size of the file written so far.</summary>
     public ulong FileSize => _builder?.FileSize ?? 0;
 
@@ -106,14 +112,14 @@ public sealed class SstFileWriter : IDisposable, IAsyncDisposable
         {
             ColumnFamilyId = _columnFamilyId,
             ColumnFamilyName = _columnFamilyName,
-            // SstFileWriter::Open: creation_time, oldest_key_time and file_creation_time are 0 (the ingesting DB stamps
-            // the file), the session id is kept for the life of the writer and each file gets the next fake file number
-            // ("rocksdb.original.file.number" 1, 2, ...).
+            // SstFileWriter::Open: creation_time and oldest_key_time are 0, the session id is kept for the life of the
+            // writer and each file gets the next fake file number ("rocksdb.original.file.number" 1, 2, ...). The
+            // builder records file_creation_time from the clock when the file is finished (since 11.14).
             DbSessionId = _dbSessionId,
             FileNumber = _nextFileNumber,
             CreationTime = 0,
             OldestKeyTime = 0,
-            FileCreationTime = 0,
+            Clock = Clock,
             EmbeddedBlobMinSize = embeddedBlobMinSize,
         };
         // WritableFileWriter::seen_error_: after a failed append the file cannot be finished (SstFileWriter::Finish

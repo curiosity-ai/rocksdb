@@ -962,7 +962,7 @@ internal sealed partial class DbImpl
                     foreach (FileMetaData f in c.Inputs(l).Files)
                     {
                         edit.DeleteFile(c.Level(l), f.FileNumber);
-                        edit.AddFile(c.OutputLevel, f.Clone());
+                        edit.AddExistingFile(c.OutputLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
                     }
                 }
                 Interlocked.Increment(ref _statTrivialMoves);
@@ -999,7 +999,9 @@ internal sealed partial class DbImpl
                 bool bottom = thread == CompactionThread.Bottom;
                 // ProcessKeyValueCompactionWithCompactionService (no snapshot checker support in remote compaction).
                 bool startedEventLogged = !c.SupportsPerKeyPlacement; // else deferred by OnCompactionStarted
-                if (Options.CompactionService is { } service && checker is null)
+                // A missing blob file repair runs locally: remote workers rebuild their input version from the MANIFEST
+                // and do not receive the repair policy (upstream #15538).
+                if (Options.CompactionService is { } service && checker is null && !c.SkipMissingBlobFiles)
                 {
                     if (!startedEventLogged)
                     {
@@ -1281,7 +1283,8 @@ internal sealed partial class DbImpl
     /// Port of DBImpl::CopyTrivialCompactionFiles (db_impl_compaction_flush.cc): copies each input file byte for byte
     /// (trivial_copy_buffer_size reads, IO_LOW, synced) to a new file number with the compaction's output temperature,
     /// and replaces the input by the copy at the same level in <paramref name="edit"/>. The copy keeps the input's
-    /// metadata (boundaries, seqnos, unique id, oldest ancestor time, ...) with a new creation time, the compaction's
+    /// metadata (boundaries, seqnos, unique id, oldest ancestor time, file creation time, ...) with a new DB ownership
+    /// start time and the "temperature copied" provenance flag, the compaction's
     /// epoch number and its own file checksum. <paramref name="created"/> receives the new file numbers (pending
     /// outputs). Each copy is reported like a compaction output (NotifyTableFileCreationStarted, then
     /// LogAndNotifyTableFileCreationFinished with the input's table properties, or with the failure).
@@ -1325,7 +1328,10 @@ internal sealed partial class DbImpl
                 copy.PathId = c.OutputPathId;
                 copy.MarkedForCompaction = false;
                 copy.Temperature = temperature;
-                copy.FileCreationTime = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                // CopyTrivialCompactionFiles: the copy is a new file for this DB to hold, but has the same contents (and
+                // file_creation_time) as the input.
+                copy.DbOwnershipStartTime = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                copy.DataFileProvenance = input.DataFileProvenance | DataFileProvenance.TemperatureChangedByCopyFlag;
                 copy.EpochNumber = c.MinInputFileEpochNumber();
                 copy.FileChecksum = checksum;
                 copy.FileChecksumFuncName = checksumFunc;
@@ -1402,6 +1408,10 @@ internal sealed partial class DbImpl
         CompactionStyle style = cfd.Options.CompactionStyle;
         if (options.ChangeLevel && style == CompactionStyle.Fifo) ThrowHelper.NotSupported("FIFO compaction does not support change_level.");
         if (style == CompactionStyle.None) ThrowHelper.NotSupported("Compaction style None does not support CompactRange");
+        if (options.SkipMissingBlobFiles && style == CompactionStyle.Fifo)
+        {
+            ThrowHelper.NotSupported("FIFO compaction does not support missing blob file repair.");
+        }
         ThrowIfManualCompactionPaused();
 
         // CompactRangeInternal: update full_history_ts_low if it's set.
@@ -1561,11 +1571,12 @@ internal sealed partial class DbImpl
                         }
                         // bottommost level intra-level compaction
                         bool hasFilter = cfd.Options.CompactionFilter is not null || cfd.Options.CompactionFilterFactory is not null;
-                        if ((options.BottommostLevelCompaction == BottommostLevelCompaction.IfHaveCompactionFilter && hasFilter)
+                        if (options.SkipMissingBlobFiles
+                            || (options.BottommostLevelCompaction == BottommostLevelCompaction.IfHaveCompactionFilter && hasFilter)
                             || options.BottommostLevelCompaction is BottommostLevelCompaction.ForceOptimized or BottommostLevelCompaction.Force)
                         {
                             // Use `next_file_number` as `max_file_num_to_ignore` to avoid rewriting newly compacted files
-                            // when it is kForceOptimized or kIfHaveCompactionFilter with compaction filter set.
+                            // during repair, kForceOptimized, or kIfHaveCompactionFilter with compaction filter set.
                             ulong ignore = options.BottommostLevelCompaction == BottommostLevelCompaction.Force ? ulong.MaxValue : nextFileNumber;
                             await RunManualCompactionAsync(cfd, finalOutputLevel, finalOutputLevel, options, begin, end, true, ignore,
                                 synchronous, cancellationToken).ConfigureAwait(false);
@@ -1693,7 +1704,7 @@ internal sealed partial class DbImpl
                     {
                         c = cfd.CompactionState.Picker.PickCompactionForCompactRange(cfd.Current.Storage, inputLevel, outputLevel,
                             options.MaxSubcompactions, beginKey, endKey, out compactionEnd, out conflict, maxFileNumToIgnore,
-                            disallowTrivialMove || options.TrimTs is not null, options.TargetPathId);
+                            disallowTrivialMove || options.TrimTs is not null || options.SkipMissingBlobFiles, options.TargetPathId);
                     }
                     if (!conflict)
                     {
@@ -1708,6 +1719,7 @@ internal sealed partial class DbImpl
                         {
                             c.BlobGarbageCollectionPolicy = options.BlobGarbageCollectionPolicy;
                             c.TrimTs = options.TrimTs;
+                            c.SkipMissingBlobFiles = options.SkipMissingBlobFiles;
                             c.MaxSubcompactions = options.MaxSubcompactions;
                             c.BlobGarbageCollectionAgeCutoffOverride = options.BlobGarbageCollectionAgeCutoff;
                             c.InputVersion = cfd.Current;
@@ -2009,7 +2021,7 @@ internal sealed partial class DbImpl
             // The files must not be in a compaction (upstream guarantees it with PauseBackgroundWork).
             if (f.BeingCompacted) ThrowHelper.NotSupported("Files of the refit level are being compacted.");
             edit.DeleteFile(level, f.FileNumber);
-            edit.AddFile(toLevel, f.Clone());
+            edit.AddExistingFile(toLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
         }
         ColumnFamilyOptions o = cfd.Options;
         var c = new Compaction(vs, o, [input], toLevel, CompactionPicker.MaxFileSizeForLevel(o, toLevel, vs.BaseLevel), long.MaxValue, 0,

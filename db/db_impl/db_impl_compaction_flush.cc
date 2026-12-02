@@ -62,6 +62,11 @@ void RecordAtomicFlushRequestReason(Statistics* stats,
   }
 }
 
+Status TableBuilderNotSupported(const ColumnFamilyData& cfd) {
+  return Status::NotSupported(
+      "Column family's table factory cannot build tables", cfd.GetName());
+}
+
 std::vector<uint64_t> MemTableIds(const autovector<ReadOnlyMemTable*>& mems) {
   std::vector<uint64_t> ids;
   ids.reserve(mems.size());
@@ -158,7 +163,7 @@ bool DBImpl::ShouldRescheduleFlushRequestToRetainUDT(
           cfd->GetUnflushedMemTableCountForWriteStallCheck(),
           /*num_l0_files=*/0,
           /*num_compaction_needed_bytes=*/0, mutable_cf_options,
-          cfd->ioptions())
+          cfd->ioptions(), cfd->is_table_builder_supported())
           .first;
   if (write_stall != WriteStallCondition::kNormal) {
     return false;
@@ -403,6 +408,8 @@ Status DBImpl::FlushMemTableToOutputFile(
   }
 
   if (!s.ok() && need_cancel) {
+    cfd->imm()->RollbackMemtableFlush(flush_job.GetMemTables(),
+                                      /*rollback_succeeding_memtables=*/false);
     flush_job.Cancel();
   }
 
@@ -786,9 +793,11 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     // Need to undo atomic flush if something went wrong, i.e. s is not OK and
     // it is not because of CF drop.
     // Have to cancel the flush jobs that have NOT executed because we need to
-    // unref the versions.
+    // unref the versions and make their picked memtables flushable again.
     for (int i = 0; i != num_cfs; ++i) {
       if (pick_status[i] && !exec_status[i].first) {
+        cfds[i]->imm()->RollbackMemtableFlush(
+            jobs[i]->GetMemTables(), /*rollback_succeeding_memtables=*/false);
         jobs[i]->Cancel();
       }
     }
@@ -1189,6 +1198,10 @@ Status DBImpl::CompactRange(const CompactRangeOptions& options,
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   assert(cfd);
 
+  if (!cfd->is_table_builder_supported()) {
+    return TableBuilderNotSupported(*cfd);
+  }
+
   if (manual_compaction_paused_.load(std::memory_order_acquire) > 0) {
     return Status::Incomplete(Status::SubCode::kManualCompactionPaused);
   }
@@ -1301,6 +1314,11 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
       cfd->ioptions().compaction_style == kCompactionStyleFIFO) {
     return Status::NotSupported(
         "FIFO compaction does not support change_level.");
+  }
+  if (options.skip_missing_blob_files &&
+      cfd->ioptions().compaction_style == kCompactionStyleFIFO) {
+    return Status::NotSupported(
+        "FIFO compaction does not support missing blob file repair.");
   }
 
   bool flush_needed = true;
@@ -1532,7 +1550,8 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
         if (s.ok()) {
           assert(final_output_level > 0);
           // bottommost level intra-level compaction
-          if ((options.bottommost_level_compaction ==
+          if (options.skip_missing_blob_files ||
+              (options.bottommost_level_compaction ==
                    BottommostLevelCompaction::kIfHaveCompactionFilter &&
                (cfd->ioptions().compaction_filter != nullptr ||
                 cfd->ioptions().compaction_filter_factory != nullptr)) ||
@@ -1541,7 +1560,7 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
               options.bottommost_level_compaction ==
                   BottommostLevelCompaction::kForce) {
             // Use `next_file_number` as `max_file_num_to_ignore` to avoid
-            // rewriting newly compacted files when it is kForceOptimized
+            // rewriting newly compacted files during repair, kForceOptimized,
             // or kIfHaveCompactionFilter with compaction filter set.
             s = RunManualCompaction(
                 cfd, final_output_level, final_output_level, options, begin,
@@ -1608,6 +1627,10 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
   auto cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   assert(cfd);
+
+  if (!cfd->is_table_builder_supported()) {
+    return TableBuilderNotSupported(*cfd);
+  }
 
   {
     InstrumentedMutexLock l(&mutex_);
@@ -1702,16 +1725,8 @@ void DBImpl::PrepareTrivialMoveEdit(Compaction& c, LogBuffer* log_buffer,
     for (size_t i = 0; i < c.num_input_files(l); i++) {
       FileMetaData* f = c.input(l, i);
       c.edit()->DeleteFile(c.level(l), f->fd.GetNumber());
-      c.edit()->AddFile(
-          c.output_level(), f->fd.GetNumber(), f->fd.GetPathId(),
-          f->fd.GetFileSize(), f->smallest, f->largest, f->fd.smallest_seqno,
-          f->fd.largest_seqno, f->marked_for_compaction, f->temperature,
-          f->oldest_blob_file_number, f->oldest_ancestor_time,
-          f->file_creation_time, f->epoch_number, f->file_checksum,
-          f->file_checksum_func_name, f->unique_id,
-          f->compensated_range_deletion_size, f->tail_size,
-          f->user_defined_timestamps_persisted, f->min_timestamp,
-          f->max_timestamp, f->file_open_metadata);
+      c.edit()->AddExistingFile(c.output_level(), *f,
+                                kProvenanceMovedBetweenLevels);
       moved_bytes += static_cast<size_t>(c.input(l, i)->fd.GetFileSize());
       ROCKS_LOG_BUFFER(
           log_buffer, "[%s] Moved #%" PRIu64 " to level-%d %" PRIu64 " bytes\n",
@@ -1919,7 +1934,7 @@ Status DBImpl::CompactFilesImpl(
   ConfigureCompactionExecutors(&compaction_job, c->column_family_data(),
                                kManualCompactionCanceledFalse_, false,
                                separate_remote_pool);
-  c->SetUseSeparateRemoteCompactionPool(separate_remote_pool);
+  c->SetSeparateRemoteCompactionPoolSelected(separate_remote_pool);
 
   // Creating a compaction influences the compaction score because the score
   // takes running compactions into account (by skipping files that are already
@@ -2292,15 +2307,7 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
     for (const auto& f : vstorage->LevelFiles(level)) {
       edit.DeleteFile(level, f->fd.GetNumber());
-      edit.AddFile(
-          to_level, f->fd.GetNumber(), f->fd.GetPathId(), f->fd.GetFileSize(),
-          f->smallest, f->largest, f->fd.smallest_seqno, f->fd.largest_seqno,
-          f->marked_for_compaction, f->temperature, f->oldest_blob_file_number,
-          f->oldest_ancestor_time, f->file_creation_time, f->epoch_number,
-          f->file_checksum, f->file_checksum_func_name, f->unique_id,
-          f->compensated_range_deletion_size, f->tail_size,
-          f->user_defined_timestamps_persisted, f->min_timestamp,
-          f->max_timestamp, f->file_open_metadata);
+      edit.AddExistingFile(to_level, *f, kProvenanceMovedBetweenLevels);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] Apply version edit:\n%s", cfd->GetName().c_str(),
@@ -2461,7 +2468,9 @@ Status DBImpl::RunManualCompaction(
 
   ManualCompactionState manual(
       cfd, input_level, output_level, compact_range_options.target_path_id,
-      exclusive, disallow_trivial_move, compact_range_options.canceled);
+      exclusive,
+      disallow_trivial_move || compact_range_options.skip_missing_blob_files,
+      compact_range_options.canceled);
   // For universal compaction, we enforce every manual compaction to compact
   // all files.
   if (begin == nullptr ||
@@ -3350,7 +3359,7 @@ Status DBImpl::WaitUntilFlushWouldNotStallWrites(ColumnFamilyData* cfd,
               cfd->GetUnflushedMemTableCountForWriteStallCheck(),
               vstorage->l0_delay_trigger_count() + 1,
               vstorage->estimated_compaction_needed_bytes(), mutable_cf_options,
-              cfd->ioptions())
+              cfd->ioptions(), cfd->is_table_builder_supported())
               .first;
     } while (write_stall_condition != WriteStallCondition::kNormal);
   }
@@ -4050,7 +4059,9 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
                        c->column_family_data()->GetName().c_str(),
                        get_time_status.ToString().c_str());
     }
-    uint64_t out_file_creation_time = static_cast<uint64_t>(tmp_current_time);
+    // The copy is a new file for this DB to hold, but has the same contents
+    // (and file_creation_time) as the input
+    uint64_t copy_time = static_cast<uint64_t>(tmp_current_time);
 
     FileOptions copied_file_options = file_options_;
     copied_file_options.temperature = c->GetOutputTemperature();
@@ -4171,7 +4182,7 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
                                    c->GetOutputTemperature() /* temperature */,
                                    in_file->oldest_blob_file_number,
                                    in_file->oldest_ancestor_time,
-                                   out_file_creation_time,
+                                   in_file->file_creation_time,
                                    c->MinInputFileEpochNumber(),
                                    dest_writer->GetFileChecksum(),
                                    dest_writer->GetFileChecksumFuncName(),
@@ -4181,6 +4192,9 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
                                    in_file->user_defined_timestamps_persisted,
                                    in_file->min_timestamp,
                                    in_file->max_timestamp};
+    out_file_metadata.db_ownership_start_time = copy_time;
+    out_file_metadata.data_file_provenance =
+        in_file->data_file_provenance | kProvenanceTemperatureChangedByCopy;
 
     if (out_table_properties) {
       c->SetOutputTableProperties(out_fname, out_table_properties);
@@ -5546,7 +5560,7 @@ Status DBImpl::BackgroundCompaction(
   IOStatus io_s;
   bool compaction_released = false;
   if (c) {
-    c->SetUseSeparateRemoteCompactionPool(separate_remote_pool);
+    c->SetSeparateRemoteCompactionPoolSelected(separate_remote_pool);
   }
   if (!c) {
     // Nothing to do
@@ -6194,8 +6208,8 @@ void DBImpl::BuildCompactionJobInfo(
   compaction_job_info->aborted = st.IsCompactionAborted();
   compaction_job_info->thread_id = env_->GetThreadID();
   compaction_job_info->job_id = job_id;
-  compaction_job_info->use_separate_remote_compaction_pool =
-      c->use_separate_remote_compaction_pool();
+  compaction_job_info->separate_remote_compaction_pool_selected =
+      c->separate_remote_compaction_pool_selected();
   compaction_job_info->base_input_level = c->start_level();
   compaction_job_info->output_level = c->output_level();
   compaction_job_info->stats = compaction_job_stats;

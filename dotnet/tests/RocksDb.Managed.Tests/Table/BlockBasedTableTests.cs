@@ -170,7 +170,7 @@ public sealed class BlockBasedTableTests
             DbId = "db-id",
             DbSessionId = "SESSION",
             FileNumber = 77,
-            FileCreationTime = 1234,
+            Clock = new FixedUnixClock(1234),
             ExternalSstFile = true,
         };
         byte[] data = BuildTable(entries, TableFormatOptions.Default, tbo);
@@ -645,4 +645,10 @@ internal sealed class DictionaryBlockCache : IBlockCache
             _map.Clear();
         }
     }
+}
+
+/// <summary>A clock that always reads the given unix time (the builder records it as the file creation time).</summary>
+internal sealed class FixedUnixClock(long unixSeconds) : TimeProvider
+{
+    public override DateTimeOffset GetUtcNow() => DateTimeOffset.FromUnixTimeSeconds(unixSeconds);
 }

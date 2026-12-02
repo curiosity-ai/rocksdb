@@ -119,6 +119,7 @@ public sealed class BlockIter : IDisposable
         _hashMapOffset = block.HashMapOffset;
         _hashNumBuckets = block.HashNumBuckets;
         UpdateModes();
+        ReportShortLastUserKeyForTests();
     }
 
     /// <summary>
@@ -148,6 +149,50 @@ public sealed class BlockIter : IDisposable
         _haveFirstKey = haveFirstKey;
         _globalSeqno = globalSeqno;
         UpdateModes();
+        ReportShortLastUserKeyForTests();
+    }
+
+    /// <summary>
+    /// <see cref="InitializeIndex(Block, InternalKeyComparator, bool, bool, bool, bool, ulong)"/> without global seqno,
+    /// per key-value verification or test reporting (Block::InitializeIndexBlockCommonPrefixCheck's own iterator).
+    /// </summary>
+    internal void InitializeIndexUnchecked(Block block, InternalKeyComparator comparator, bool keyIncludesSeq, bool valueIsFull,
+        bool haveFirstKey, bool valueDeltaEscape)
+    {
+        Reset(block, BlockIterKind.Index, comparator);
+        _kvProtectionBytes = 0;
+        _keysAreInternal = keyIncludesSeq;
+        _valueDeltaEncoded = !valueIsFull;
+        _valueDeltaEscape = valueDeltaEscape;
+        _haveFirstKey = haveFirstKey;
+        UpdateModes();
+    }
+
+    /// <summary>
+    /// Test hooks "Block::InitializeDataBlockCommonPrefixCheck:LastUserKeyShorter" and
+    /// "Block::InitializeIndexBlockCommonPrefixCheck:LastUserKeyShorter" (upstream #15556): with
+    /// ReverseBytewiseComparator, fires when the block's stored common prefix extends past its last user key (written by
+    /// RocksDB 11.10 through 11.13). Upstream checks every such block on load to switch its seeks to full-key
+    /// comparisons; this port always compares full keys, so the check only runs in DEBUG builds while a test listens.
+    /// </summary>
+    [System.Diagnostics.Conditional("DEBUG")]
+    private void ReportShortLastUserKeyForTests()
+    {
+        if (_prefixLength == 0 || _kind == BlockIterKind.Meta || _icmp.UserComparator is not ReverseBytewiseComparator) return;
+        if (_kind == BlockIterKind.Data)
+        {
+            const string Hook = "Block::InitializeDataBlockCommonPrefixCheck:LastUserKeyShorter";
+            if (TestHooks.IsSet(Hook) && _block!.DataBlockLastUserKeyShorterThanCommonPrefix()) TestHooks.Invoke(Hook);
+        }
+        else
+        {
+            const string Hook = "Block::InitializeIndexBlockCommonPrefixCheck:LastUserKeyShorter";
+            if (TestHooks.IsSet(Hook) && _block!.IndexBlockLastUserKeyShorterThanCommonPrefix(_icmp, _keysAreInternal, !_valueDeltaEncoded,
+                _haveFirstKey, _valueDeltaEscape))
+            {
+                TestHooks.Invoke(Hook);
+            }
+        }
     }
 
     /// <summary>

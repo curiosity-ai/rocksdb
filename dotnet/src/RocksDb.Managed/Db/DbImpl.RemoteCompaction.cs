@@ -104,8 +104,23 @@ internal sealed partial class DbImpl
         ulong[] snapshots, int jobId, bool bottom, ulong optionsFileNumber, bool synchronous, CancellationToken ct)
     {
         BackgroundThreadPool pool = bottom ? BackgroundThreadPool.Bottom : BackgroundThreadPool.Low;
+        // CompactionJob::ShouldUseLocalCompaction (#15517): the filter order the job requires (InvalidArgument for a
+        // filter/factory mismatch fails the compaction). A merge-before-filter job runs locally unless the service
+        // supports the order.
+        ColumnFamilyOptions cfOptions = c.Options;
+        CompactionFilterFactory? factory = cfOptions.CompactionFilter is null
+            && cfOptions.CompactionFilterFactory is { } f0 && f0.ShouldFilterTableFileCreation(TableFileCreationReason.Compaction)
+            ? f0 : null;
+        bool mergeBeforeFilter = CompactionFilterMergeOrders.Get(cfOptions.CompactionFilter, factory, TableFileCreationReason.Compaction)
+            == CompactionFilterMergeOrder.MergeBeforeFilter;
+        if (mergeBeforeFilter && !service.SupportsMergeBeforeFilter)
+        {
+            LogInfo("[" + cfd.Name + "] [JOB " + jobId + "] Merge-before-filter compaction runs locally: the compaction service does not support it");
+            return null;
+        }
         var input = new CompactionServiceInput
         {
+            MergeBeforeFilter = mergeBeforeFilter,
             CfName = cfd.Name,
             OutputLevel = c.OutputLevel,
             DbId = Identity.DbId,
@@ -137,7 +152,10 @@ internal sealed partial class DbImpl
         byte[] binary = CompactionServiceFormat.Write(input);
         var info = new CompactionServiceJobInfo(DbName, Identity.DbId, Identity.SessionId, cfd.Id, cfd.Name, (ulong)jobId,
             bottom ? CompactionThreadPriority.Bottom : CompactionThreadPriority.Low, c.Reason, c.IsFullCompaction, c.IsManual, c.BottommostLevel,
-            c.StartLevel, c.OutputLevel);
+            c.StartLevel, c.OutputLevel)
+        {
+            MergeBeforeFilter = mergeBeforeFilter,
+        };
         LogInfo("[" + cfd.Name + "] [JOB " + jobId + "] Starting remote compaction (output level: " + c.OutputLevel + "): "
             + string.Join(", ", input.InputFiles));
         CompactionServiceScheduleResponse response = await CallServiceAsync(static s => s.Service.ScheduleAsync(s.Info, s.Binary, s.Ct),
@@ -185,6 +203,21 @@ internal sealed partial class DbImpl
         {
             parseError = e;
         }
+        if (result is { MergeOrderMismatch: true }
+            && waited.Status is CompactionServiceJobStatus.Success or CompactionServiceJobStatus.Failure)
+        {
+            // The worker declined the filter order before processing any input. A decline that carries anything else is
+            // not one a worker produces.
+            if (result.StatusCode != StatusCode.NotSupported || result.OutputFiles.Count != 0 || result.BlobFileAdditions.Count != 0
+                || result.BlobFileGarbages.Count != 0 || result.Stats.NumInputRecords != 0 || result.MergeBeforeFilterVersion != 0)
+            {
+                service.OnInstallation(response.ScheduledJobId, CompactionServiceJobStatus.Failure);
+                throw RocksDbException.Corruption("Invalid remote compaction filter order decline");
+            }
+            LogWarn(jobTag + "Worker declined compaction filter order; falling back to local compaction");
+            service.OnInstallation(response.ScheduledJobId, CompactionServiceJobStatus.UseLocal);
+            return null;
+        }
         if (waited.Status != CompactionServiceJobStatus.Success)
         {
             LogWarn(jobTag + "Remote compaction failed.");
@@ -216,6 +249,15 @@ internal sealed partial class DbImpl
             LogWarn(jobTag + "Remote compaction returned a non-OK result: " + result.StatusMessage);
             service.OnInstallation(response.ScheduledJobId, CompactionServiceJobStatus.Failure);
             throw result.ToException();
+        }
+        // The worker acknowledges the order it actually applied; a missing or wrong acknowledgment (an older worker that
+        // ignored merge_before_filter) falls back to local compaction before any output is imported.
+        ulong expectedMergeVersion = mergeBeforeFilter ? CompactionServiceResult.MergeBeforeFilterVersionCurrent : 0;
+        if (result.MergeBeforeFilterVersion != expectedMergeVersion)
+        {
+            LogWarn(jobTag + "Declining remote compaction filter order acknowledgment; falling back to local compaction");
+            service.OnInstallation(response.ScheduledJobId, CompactionServiceJobStatus.UseLocal);
+            return null;
         }
         bool blobResult = result.BlobFileAdditions.Count > 0 || result.BlobFileGarbages.Count > 0;
         foreach (CompactionServiceOutputFile f in result.OutputFiles) blobResult |= f.OldestBlobFileNumber != FileMetaData.InvalidBlobFileNumber;
@@ -250,6 +292,10 @@ internal sealed partial class DbImpl
                     OldestBlobFileNumber = f.OldestBlobFileNumber,
                     OldestAncestorTime = f.OldestAncestorTime,
                     FileCreationTime = f.FileCreationTime,
+                    // ProcessKeyValueCompactionWithCompactionService: the remote worker wrote the file on this DB's
+                    // behalf; treat it like a local compaction output (by the worker's clock, as its file_creation_time).
+                    DbOwnershipStartTime = f.FileCreationTime,
+                    DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Compaction),
                     EpochNumber = f.EpochNumber,
                     FileChecksum = f.FileChecksum,
                     FileChecksumFuncName = f.FileChecksumFuncName,
@@ -488,6 +534,7 @@ internal sealed partial class DbImpl
         }
         Compaction? c = null;
         CompactionJob? job = null;
+        var mergeOrder = new RemoteMergeOrderCheck(ci.MergeBeforeFilter);
         bool ok = false;
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
@@ -515,7 +562,7 @@ internal sealed partial class DbImpl
             if (ci.DbId.Length > 0) Identity = Identity with { DbId = ci.DbId };
             CancellationToken ct = options.Canceled;
             job = CompactionJob.ForRange(this, cfd, c, ci.Snapshots.ToArray(), Versions.NewFileNumber, ct,
-                ci.HasBegin ? ci.Begin : null, ci.HasEnd ? ci.End : null, outputPath, ci.PreserveTimeMinSeqnoFloor);
+                ci.HasBegin ? ci.Begin : null, ci.HasEnd ? ci.End : null, outputPath, ci.PreserveTimeMinSeqnoFloor, mergeOrder);
             await job.RunAsync(synchronous).ConfigureAwait(false);
             FileSystem.SyncDirectory(outputPath);
             FillResult(result, cfd, c, job, System.Diagnostics.Stopwatch.GetElapsedTime(start));
@@ -532,6 +579,9 @@ internal sealed partial class DbImpl
         }
         finally
         {
+            // ValidateCompactionFilterMergeOrder writes the order acknowledgment (or the decline) into the result.
+            result.MergeBeforeFilterVersion = mergeOrder.Mismatch ? 0 : mergeOrder.AppliedVersion;
+            result.MergeOrderMismatch = mergeOrder.Mismatch;
             if (c is not null)
             {
                 lock (_mutex)

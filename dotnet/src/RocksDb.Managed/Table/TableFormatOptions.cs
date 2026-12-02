@@ -172,7 +172,12 @@ public sealed record TableBuilderOptions
     public bool OptimizeFiltersForHits { get; init; }
     public ulong OldestKeyTime { get; init; }
     public ulong NewestKeyTime { get; init; }
-    public ulong FileCreationTime { get; init; }
+    /// <summary>
+    /// The clock (ImmutableOptions::clock) block-based tables read when the builder finishes the file to record
+    /// "rocksdb.file.creation.time" (BlockBasedTableBuilder::Finish), so the time is no earlier than when any entry was
+    /// added. Default: the system clock.
+    /// </summary>
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
     /// <summary>"rocksdb.creation.time" (oldest ancestor time).</summary>
     public ulong CreationTime { get; init; }
     public ulong FileNumber { get; init; }

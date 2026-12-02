@@ -247,4 +247,139 @@ public sealed class SecondaryManifestTailingTests
         Assert.AreEqual(2, sec.GetLiveFilesMetadata().Count);
         AssertSameContents(primary, sec, 100, "after restore");
     }
+
+    /// <summary>
+    /// 3993edbf3 (db_secondary_test.cc, ManifestTailer::BuilderHoldsPointInTime): the primary restarts with a new
+    /// MANIFEST, and the secondary's file system shows only its first records, before the one listing the default column
+    /// family's files. The catch-up switches to the new MANIFEST but keeps the installed view (an empty replayed state is
+    /// not a point in time of the primary); once the rest of the MANIFEST is visible, the next catch-up installs it.
+    /// </summary>
+    [TestMethod]
+    public async Task SecondaryKeepsViewWhileNewManifestListsNoFilesYet()
+    {
+        MemoryFileSystem fs = NewFs();
+        var capped = new CappedManifestFileSystem(fs);
+        RocksDatabase primary = await RocksDatabase.OpenAsync(DbPath, NewOptions(fs), SmallCf(autoCompactions: false));
+        try
+        {
+            primary.Put(B("foo"), B("v1"));
+            await primary.FlushAsync();
+            await using RocksDatabase sec = await RocksDatabase.OpenAsSecondaryAsync(DbPath, "/sec-partial", new DbOptions { FileSystem = capped });
+            Assert.AreEqual("v1", GetString(sec, "foo"));
+            int opens = sec.SecondaryManifestTailStats.ManifestOpens;
+
+            // The primary restarts: a new MANIFEST, of which the secondary sees only the records before the file list.
+            await primary.DisposeAsync();
+            primary = await RocksDatabase.OpenAsync(DbPath, NewOptions(fs), SmallCf(autoCompactions: false));
+            capped.CapBeforeFirstFileList(FileNames.GetCurrentManifestPath(fs, DbPath, out _));
+            await sec.TryCatchUpWithPrimaryAsync();
+            Assert.IsGreaterThan(opens, sec.SecondaryManifestTailStats.ManifestOpens, "the catch-up switched to the new MANIFEST");
+            Assert.AreEqual("v1", GetString(sec, "foo"), "the secondary keeps its view");
+            Assert.HasCount(1, sec.GetLiveFilesMetadata());
+
+            // Still partial, while the primary writes on: nothing lost.
+            primary.Put(B("bar"), B("v2"));
+            await primary.FlushAsync();
+            await sec.TryCatchUpWithPrimaryAsync();
+            Assert.AreEqual("v1", GetString(sec, "foo"));
+
+            // The whole MANIFEST visible: the primary's current state is installed.
+            capped.Lift();
+            await sec.TryCatchUpWithPrimaryAsync();
+            Assert.AreEqual("v1", GetString(sec, "foo"));
+            Assert.AreEqual("v2", GetString(sec, "bar"));
+            Assert.HasCount(2, sec.GetLiveFilesMetadata());
+        }
+        finally
+        {
+            await primary.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Forwards to an inner file system, except that sequential reads of one MANIFEST stop at a cap (as if the rest of the
+    /// file were not visible yet) until <see cref="Lift"/>.
+    /// </summary>
+    private sealed class CappedManifestFileSystem(MemoryFileSystem inner) : IFileSystem
+    {
+        private volatile string? _cappedPath;
+        private long _cap;
+
+        /// <summary>Caps <paramref name="manifestPath"/> at the start of its first record that sets a log number.</summary>
+        public void CapBeforeFirstFileList(string manifestPath)
+        {
+            byte[] bytes = inner.ReadAllBytes(manifestPath);
+            int offset = 0;
+            while (true)
+            {
+                Assert.IsLessThan(bytes.Length, offset + 7, "no file list record");
+                int length = bytes[offset + 4] | (bytes[offset + 5] << 8);
+                Assert.AreEqual((byte)1, bytes[offset + 6], "expected a full (unfragmented) record");
+                VersionEdit edit = VersionEdit.DecodeFrom(bytes.AsSpan(offset + 7, length));
+                if (edit.LogNumber.HasValue) break;
+                offset += 7 + length;
+            }
+            Assert.IsGreaterThan(0, offset);
+            _cap = offset;
+            _cappedPath = manifestPath;
+        }
+
+        public void Lift() => _cappedPath = null;
+
+        private ISequentialFile Wrap(string path, ISequentialFile f) => path == _cappedPath ? new Capped(this, path, f) : f;
+
+        private sealed class Capped(CappedManifestFileSystem fs, string path, ISequentialFile inner) : ISequentialFile
+        {
+            private long _position;
+
+            private int Limit(int requested) => fs._cappedPath == path ? (int)Math.Min(requested, Math.Max(0, fs._cap - _position)) : requested;
+
+            public int Read(Span<byte> destination)
+            {
+                int n = inner.Read(destination[..Limit(destination.Length)]);
+                _position += n;
+                return n;
+            }
+
+            public async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken cancellationToken = default)
+            {
+                int n = await inner.ReadAsync(destination[..Limit(destination.Length)], cancellationToken);
+                _position += n;
+                return n;
+            }
+
+            public void Skip(long bytes)
+            {
+                inner.Skip(bytes);
+                _position += bytes;
+            }
+
+            public void Dispose() => inner.Dispose();
+        }
+
+        private IFileSystem Inner => inner;
+
+        public IWritableFile CreateWritable(string path, bool truncate = true) => Inner.CreateWritable(path, truncate);
+        public IWritableFile CreateWritable(string path, bool truncate, WritableFileOptions options) => Inner.CreateWritable(path, truncate, options);
+        public IWritableFile ReopenWritable(string path, WritableFileOptions options) => Inner.ReopenWritable(path, options);
+        public IWritableFile ReuseWritable(string path, string oldPath, WritableFileOptions options) => Inner.ReuseWritable(path, oldPath, options);
+        public IRandomAccessFile OpenRandomAccess(string path) => Inner.OpenRandomAccess(path);
+        public IRandomAccessFile OpenRandomAccess(string path, RandomAccessFileOptions options) => Inner.OpenRandomAccess(path, options);
+        public ISequentialFile OpenSequential(string path) => Wrap(path, Inner.OpenSequential(path));
+        public ISequentialFile OpenSequential(string path, SequentialFileOptions options) => Wrap(path, Inner.OpenSequential(path, options));
+        public bool FileExists(string path) => Inner.FileExists(path);
+        public long GetFileSize(string path) => path == _cappedPath ? Math.Min(_cap, Inner.GetFileSize(path)) : Inner.GetFileSize(path);
+        public void DeleteFile(string path) => Inner.DeleteFile(path);
+        public void RenameFile(string source, string target) => Inner.RenameFile(source, target);
+        public void CreateDirectoryIfMissing(string path) => Inner.CreateDirectoryIfMissing(path);
+        public IEnumerable<string> GetChildren(string directory) => Inner.GetChildren(directory);
+        public IDisposable LockFile(string path) => Inner.LockFile(path);
+        public void SyncDirectory(string path) => Inner.SyncDirectory(path);
+        public bool DirectoryExists(string path) => Inner.DirectoryExists(path);
+        public void DeleteDirectory(string path) => Inner.DeleteDirectory(path);
+        public void LinkFile(string source, string target) => Inner.LinkFile(source, target);
+        public DateTimeOffset GetFileModificationTime(string path) => Inner.GetFileModificationTime(path);
+        public long GetFreeSpace(string path) => Inner.GetFreeSpace(path);
+        public void WriteAt(string path, long offset, ReadOnlySpan<byte> data) => Inner.WriteAt(path, offset, data);
+    }
 }

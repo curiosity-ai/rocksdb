@@ -627,6 +627,12 @@ DEFINE_uint64(subcompactions, 1,
 static const bool FLAGS_subcompactions_dummy __attribute__((__unused__)) =
     RegisterFlagValidator(&FLAGS_subcompactions, &ValidateUint32Range);
 
+DEFINE_bool(
+    compact_range_skip_missing_blob_files, false,
+    "Enable offline missing blob reference repair for manual CompactRange "
+    "calls. Deliberately deletes unavailable values whose external blob files "
+    "are absent from the input Version; FIFO compaction is unsupported.");
+
 DEFINE_uint64(compact_all_parallelism, 1,
               "Maximum number of independent DBs compacted concurrently by "
               "the compactall benchmark.");
@@ -772,8 +778,27 @@ DEFINE_bool(index_with_first_key, false, "Include first key in the index");
 DEFINE_bool(use_trie_index, false,
             "Use trie-based user-defined index (UDI) for block-based tables. "
             "Builds a LOUDS-encoded succinct trie from separator keys, "
-            "providing space reduction compared to the default binary search "
-            "index. Requires BytewiseComparator.");
+            "providing space reduction compared to the standard index. "
+            "Requires BytewiseComparator.");
+
+DEFINE_int32(index_mode,
+             static_cast<int32_t>(
+                 ROCKSDB_NAMESPACE::BlockBasedTableOptions().index_mode),
+             "BlockBasedTableOptions::index_mode: 0=kStandardOnly, "
+             "1=kStandardDefault (trie built, standard index read by default), "
+             "2=kCustomDefault (trie read by default), 3=kCustomOnly (only the "
+             "trie is built), 4=kStandardRequired (like kStandardDefault, but "
+             "an SST without the trie is an error). Values 2-4 require "
+             "--use_trie_index.");
+
+DEFINE_int32(
+    read_index, -1,
+    "Per-read ReadOptions::ReadIndex override (only meaningful with "
+    "--use_trie_index=1). -1=auto (kPreferCustom for secondary UDI modes, "
+    "kDefault otherwise), 0=kDefault (use whatever index_mode says), "
+    "1=kBuiltin (force the standard index), "
+    "2=kPreferCustom (use the UDI when this SST has one, fall back to "
+    "standard otherwise).");
 
 DEFINE_bool(
     optimize_filters_for_memory,
@@ -963,6 +988,12 @@ DEFINE_bool(read_cache_direct_read, true,
             "Whether to use Direct IO for reading from read cache");
 
 DEFINE_bool(use_keep_filter, false, "Whether to use a noop compaction filter");
+
+DEFINE_bool(merge_before_compaction_filter, false,
+            "Use merge-before-filter order for merge_filter_benchmark.");
+DEFINE_string(merge_filter_benchmark, "",
+              "Compaction filter for merge benchmarks: v2_keep, v4_keep, or "
+              "remove_operands (removes about 90% of operand keys).");
 
 static bool ValidateCacheNumshardbits(const char* flagname, int32_t value) {
   if (value >= 20) {
@@ -3818,7 +3849,7 @@ class Benchmark {
   int64_t max_num_range_tombstones_;
   ReadOptions read_options_;
   WriteOptions write_options_;
-  std::shared_ptr<ROCKSDB_NAMESPACE::UserDefinedIndexFactory> udi_factory_;
+  std::shared_ptr<ROCKSDB_NAMESPACE::IndexFactory> udi_factory_;
   Options open_options_;  // keep options around to properly destroy db later
   TraceOptions trace_options_;
   TraceOptions block_cache_trace_options_;
@@ -3894,6 +3925,43 @@ class Benchmark {
   bool SanityCheck() {
     if (FLAGS_compression_ratio > 1) {
       fprintf(stderr, "compression_ratio should be between 0 and 1\n");
+      return false;
+    }
+    if (FLAGS_index_mode < 0 || FLAGS_index_mode > 4) {
+      fprintf(stderr, "--index_mode=%d out of range [0..4]\n",
+              FLAGS_index_mode);
+      return false;
+    }
+    if (!FLAGS_use_trie_index && FLAGS_index_mode > 1) {
+      fprintf(stderr,
+              "--index_mode=%d requires --use_trie_index=1; only "
+              "kStandardOnly (0) or kStandardDefault (1) is valid without a "
+              "UDI factory\n",
+              FLAGS_index_mode);
+      return false;
+    }
+    if (FLAGS_read_index < -1 || FLAGS_read_index > 2) {
+      fprintf(stderr, "--read_index=%d out of range [-1..2]\n",
+              FLAGS_read_index);
+      return false;
+    }
+    if (!FLAGS_use_trie_index && FLAGS_read_index > 0) {
+      // Without a UDI factory no custom index reader is ever installed, so a
+      // non-default read_index would silently do nothing. Reject it instead of
+      // reporting numbers from a setting that never took effect.
+      fprintf(stderr,
+              "--read_index=%d requires --use_trie_index=1; without a UDI "
+              "factory only auto (-1) or kDefault (0) has any effect\n",
+              FLAGS_read_index);
+      return false;
+    }
+    if (FLAGS_read_index == 1 && FLAGS_index_mode == 3) {
+      // kBuiltin against a kCustomOnly SST fails loudly by design: that file
+      // has only a standard-index stub.
+      fprintf(stderr,
+              "--read_index=1 (kBuiltin) is incompatible with "
+              "--index_mode=3 (kCustomOnly); those SSTs have only a "
+              "standard-index stub\n");
       return false;
     }
     return true;
@@ -4176,6 +4244,72 @@ class Benchmark {
     }
 
     const char* Name() const override { return "KeepFilter"; }
+  };
+
+  class MergeBenchmarkFilter : public CompactionFilter {
+   public:
+    MergeBenchmarkFilter(MergeOrder order, bool remove_operands)
+        : order_(order), remove_operands_(remove_operands) {}
+
+    MergeOrder GetMergeOrder() const override { return order_; }
+    const char* Name() const override { return "MergeBenchmarkFilterV2"; }
+
+    Decision FilterV2(int /*level*/, const Slice& key, ValueType type,
+                      const Slice& /*value*/, std::string* /*new_value*/,
+                      std::string* /*skip_until*/) const override {
+      return remove_operands_ && type == ValueType::kMergeOperand &&
+                     XXH64(key.data(), key.size(), 301) % 10 != 0
+                 ? Decision::kRemove
+                 : Decision::kKeep;
+    }
+
+   private:
+    const MergeOrder order_;
+    const bool remove_operands_;
+  };
+
+  class MergeBenchmarkFilterV4 : public MergeBenchmarkFilter {
+   public:
+    explicit MergeBenchmarkFilterV4(MergeOrder order)
+        : MergeBenchmarkFilter(order, false) {}
+
+    const char* Name() const override { return "MergeBenchmarkFilterV4"; }
+    bool SupportsFilterV4() const override { return true; }
+
+    Decision FilterV4(
+        int /*level*/, const Slice& /*key*/, ValueType /*type*/,
+        const Slice* /*value*/, const WideColumns* /*columns*/,
+        std::string* /*new_value*/,
+        std::vector<std::pair<std::string, std::string>>* /*new_columns*/,
+        std::string* /*skip_until*/,
+        WideColumnBlobResolver* /*resolver*/) const override {
+      return Decision::kKeep;
+    }
+  };
+
+  class MergeBenchmarkFilterFactory : public CompactionFilterFactory {
+   public:
+    MergeBenchmarkFilterFactory(CompactionFilter::MergeOrder order,
+                                const std::string& style)
+        : order_(order), style_(style) {}
+
+    CompactionFilter::MergeOrder GetMergeOrder() const override {
+      return order_;
+    }
+    const char* Name() const override { return "MergeBenchmarkFilterFactory"; }
+
+    std::unique_ptr<CompactionFilter> CreateCompactionFilter(
+        const CompactionFilter::Context& /*context*/) override {
+      if (style_ == "v4_keep") {
+        return std::make_unique<MergeBenchmarkFilterV4>(order_);
+      }
+      return std::make_unique<MergeBenchmarkFilter>(
+          order_, style_ == "remove_operands");
+    }
+
+   private:
+    const CompactionFilter::MergeOrder order_;
+    const std::string style_;
   };
 
   static std::shared_ptr<MemoryAllocator> GetCacheAllocator() {
@@ -4636,8 +4770,19 @@ class Benchmark {
       read_options_.auto_readahead_size = FLAGS_auto_readahead_size;
       read_options_.auto_refresh_iterator_with_snapshot =
           FLAGS_auto_refresh_iterator_with_snapshot;
-      if (FLAGS_use_trie_index && udi_factory_) {
-        read_options_.table_index_factory = udi_factory_.get();
+      const BlockBasedTableOptions::IndexMode index_mode =
+          static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
+      if (FLAGS_read_index >= 0) {
+        read_options_.read_index =
+            static_cast<ReadOptions::ReadIndex>(FLAGS_read_index);
+      } else if (udi_factory_ &&
+                 (index_mode ==
+                      BlockBasedTableOptions::IndexMode::kStandardDefault ||
+                  index_mode ==
+                      BlockBasedTableOptions::IndexMode::kStandardRequired)) {
+        // Read through the trie when it is the secondary index, as
+        // --use_trie_index did before --index_mode existed.
+        read_options_.read_index = ReadOptions::ReadIndex::kPreferCustom;
       }
 
       void (Benchmark::*method)(ThreadState*) = nullptr;
@@ -6197,6 +6342,8 @@ class Benchmark {
         fprintf(stdout, "Integrated BlobDB: blob cache disabled\n");
       }
 
+      block_based_options.index_mode =
+          static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
       if (FLAGS_use_trie_index) {
         udi_factory_ = std::make_shared<trie_index::TrieIndexFactory>();
         block_based_options.user_defined_index_factory = udi_factory_;
@@ -6507,6 +6654,34 @@ class Benchmark {
         options.file_checksum_gen_factory.reset(
             new FileChecksumGenCrc32cFactory());
       }
+    }
+
+    if (!FLAGS_merge_filter_benchmark.empty()) {
+      if (FLAGS_merge_filter_benchmark != "v2_keep" &&
+          FLAGS_merge_filter_benchmark != "v4_keep" &&
+          FLAGS_merge_filter_benchmark != "remove_operands") {
+        fprintf(stderr, "Invalid merge_filter_benchmark\n");
+        db_bench_exit(1);
+      }
+      if (options.compaction_filter ||
+          (options.compaction_filter_factory &&
+           !options.compaction_filter_factory->IsInstanceOf(
+               "MergeBenchmarkFilterFactory"))) {
+        fprintf(stderr,
+                "merge_filter_benchmark requires no configured filter\n");
+        db_bench_exit(1);
+      }
+      const CompactionFilter::MergeOrder order =
+          FLAGS_merge_before_compaction_filter
+              ? CompactionFilter::MergeOrder::kMergeBeforeFilter
+              : CompactionFilter::MergeOrder::kFilterBeforeMerge;
+      options.compaction_filter_factory =
+          std::make_shared<MergeBenchmarkFilterFactory>(
+              order, FLAGS_merge_filter_benchmark);
+      fprintf(stdout, "Merge benchmark filter=%s order=%s\n",
+              FLAGS_merge_filter_benchmark.c_str(),
+              FLAGS_merge_before_compaction_filter ? "merge-before-filter"
+                                                   : "legacy");
     }
 
     if (FLAGS_num_multi_db <= 1) {
@@ -7651,7 +7826,16 @@ class Benchmark {
       auto compactionOptions = CompactRangeOptions();
       compactionOptions.max_subcompactions =
           static_cast<uint32_t>(FLAGS_subcompactions);
-      db->CompactRange(compactionOptions, nullptr, nullptr);
+      compactionOptions.skip_missing_blob_files =
+          FLAGS_compact_range_skip_missing_blob_files;
+      const Status status =
+          db->CompactRange(compactionOptions, nullptr, nullptr);
+      if (!status.ok()) {
+        thread->shared->SetFatal(
+            status, "DoDeterministicCompact: CompactRange failed: " +
+                        status.ToString());
+        return status;
+      }
     } else {
       fprintf(stdout,
               "%-12s : skipped (-compaction_stype=kCompactionStyleNone)\n",
@@ -11125,7 +11309,12 @@ class Benchmark {
     cro.bottommost_level_compaction =
         BottommostLevelCompaction::kForceOptimized;
     cro.max_subcompactions = static_cast<uint32_t>(FLAGS_subcompactions);
-    db->CompactRange(cro, nullptr, nullptr);
+    cro.skip_missing_blob_files = FLAGS_compact_range_skip_missing_blob_files;
+    const Status status = db->CompactRange(cro, nullptr, nullptr);
+    if (!status.ok()) {
+      thread->shared->SetFatal(
+          status, "Compact: CompactRange failed: " + status.ToString());
+    }
   }
 
   // Creates SST files with SstFileWriter and ingests them into the DB via
@@ -11450,6 +11639,8 @@ class Benchmark {
 
         CompactRangeOptions cro;
         cro.max_subcompactions = max_subcompactions;
+        cro.skip_missing_blob_files =
+            FLAGS_compact_range_skip_missing_blob_files;
         Status status = db->CompactRange(cro, nullptr, nullptr);
 
         const double elapsed_seconds =

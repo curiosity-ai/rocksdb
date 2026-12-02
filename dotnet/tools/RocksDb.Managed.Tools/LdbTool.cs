@@ -4,6 +4,7 @@ using RocksDb.Managed.Compression;
 using RocksDb.Managed.Db;
 using RocksDb.Managed.Db.Iterators;
 using RocksDb.Managed.Env;
+using RocksDb.Managed.Logging;
 using RocksDb.Managed.Wal;
 
 namespace RocksDb.Managed.Tools;
@@ -567,7 +568,7 @@ internal sealed class LdbTool
             {
                 case FileType.WalFile: DumpWalFiles(path, printHeader: true, printValues: true, onlySeqnoGaps: false); return;
                 case FileType.TableFile: DumpSstFile(path, _keyHex, showProperties: true, Opt("from") is { } sf ? KeyArg(sf) : [], Opt("to") is { } st ? KeyArg(st) : []); return;
-                case FileType.DescriptorFile: DumpManifestFile(path, verbose: false, hex: _keyHex); return;
+                case FileType.DescriptorFile: DumpManifestFile(path, verbose: false, hex: _keyHex, json: false); return;
                 default: throw new ToolException("File type not supported: " + path);
             }
         }
@@ -1050,7 +1051,7 @@ internal sealed class LdbTool
             manifest = _dbPath + "/" + matched;
         }
         if (verbose) W("Processing Manifest file " + manifest + "\n");
-        DumpManifestFile(manifest, verbose, _keyHex);
+        DumpManifestFile(manifest, verbose, _keyHex, Flag("json"));
         if (verbose) W("Processing Manifest file " + manifest + " done\n");
     }
 
@@ -1060,17 +1061,21 @@ internal sealed class LdbTool
     }
 
     /// <summary>VersionSet::DumpManifest + DumpManifestHandler (db/version_set.cc, db/version_edit_handler.cc).</summary>
-    private void DumpManifestFile(string manifest, bool verbose, bool hex)
+    private void DumpManifestFile(string manifest, bool verbose, bool hex, bool json)
     {
         var replayer = new ManifestReplayer(null);
         RecoveredVersionState state;
+        int editCount = 0;
         try
         {
             using ManifestLogReader reader = ManifestLogReader.Open(_fs, manifest);
             while (reader.TryReadRecord(out ReadOnlySpan<byte> record))
             {
                 VersionEdit edit = VersionEdit.DecodeFrom(record);
-                if (verbose) W(EditDebugString(edit, hex));
+                // DumpManifestHandler::ApplyVersionEdit: one DebugJSON line per edit with --json, else DebugString.
+                if (json) W(EditDebugJson(edit, editCount, hex) + "\n");
+                else if (verbose) W(EditDebugString(edit, hex));
+                editCount++;
                 replayer.Apply(edit);
             }
             state = replayer.Finish();
@@ -1145,6 +1150,8 @@ internal sealed class LdbTool
             r.Append(" oldest_ancester_time:").Append(f.OldestAncestorTime);
             r.Append(" file_creation_time:").Append(f.FileCreationTime);
             r.Append(" epoch_number:").Append(f.EpochNumber);
+            if (f.DbOwnershipStartTime != FileMetaData.UnknownDbOwnershipStartTime) r.Append(" db_ownership_start_time:").Append(f.DbOwnershipStartTime);
+            if (f.DataFileProvenance != 0) r.Append(" data_file_provenance:").Append(DataFileProvenance.ToDebugString(f.DataFileProvenance));
             r.Append(" file_checksum:").Append(Convert.ToHexString(f.FileChecksum));
             r.Append(" file_checksum_func_name: ").Append(f.FileChecksumFuncName);
             if (f.Temperature != Temperature.Unknown) r.Append(" temperature: ").Append((int)f.Temperature);
@@ -1175,6 +1182,121 @@ internal sealed class LdbTool
         if (e.FullHistoryTsLow is { Length: > 0 } ts) r.Append("\n FullHistoryTsLow: ").Append(ToolText.ToString(ts, hex));
         r.Append("\n}\n");
         return r.ToString();
+    }
+
+    /// <summary>
+    /// VersionEdit::DebugJSON(edit_num, hex_key) (db/version_edit.cc), written with the JSONWriter port. Deviation: the
+    /// opaque kSubcompactionProgress payload is not decoded, so "SubcompactionProgress" is left out.
+    /// </summary>
+    internal static string EditDebugJson(VersionEdit e, int editNum, bool hex)
+    {
+        var jw = new JsonWriter();
+        jw.Add("EditNumber").Add(editNum);
+        if (e.DbId is not null) jw.Add("DB ID").Add(e.DbId);
+        if (e.ComparatorName is not null) jw.Add("Comparator").Add(e.ComparatorName);
+        if (e.LogNumber is ulong ln) jw.Add("LogNumber").Add(ln);
+        if (e.PrevLogNumber is ulong pln) jw.Add("PrevLogNumber").Add(pln);
+        if (e.NextFileNumber is ulong nf) jw.Add("NextFileNumber").Add(nf);
+        if (e.MaxColumnFamily is uint mcf) jw.Add("MaxColumnFamily").Add((ulong)mcf);
+        if (e.MinLogNumberToKeep is ulong ml) jw.Add("MinLogNumberToKeep").Add(ml);
+        if (e.LastSequence is ulong ls) jw.Add("LastSeq").Add(ls);
+        if (e.DeletedFiles.Count > 0)
+        {
+            jw.Add("DeletedFiles");
+            jw.StartArray();
+            foreach ((int level, ulong number) in e.DeletedFiles)
+            {
+                jw.StartArrayedObject();
+                jw.Add("Level").Add(level);
+                jw.Add("FileNumber").Add(number);
+                jw.EndArrayedObject();
+            }
+            jw.EndArray();
+        }
+        if (e.NewFiles.Count > 0)
+        {
+            jw.Add("AddedFiles");
+            jw.StartArray();
+            foreach (NewFileEntry nfe in e.NewFiles)
+            {
+                FileMetaData f = nfe.Meta;
+                jw.StartArrayedObject();
+                jw.Add("Level").Add(nfe.Level);
+                jw.Add("FileNumber").Add(f.FileNumber);
+                jw.Add("FileSize").Add(f.FileSize);
+                jw.Add("SmallestIKey").Add(ToolText.InternalKeyDebugString(f.Smallest, hex));
+                jw.Add("LargestIKey").Add(ToolText.InternalKeyDebugString(f.Largest, hex));
+                // Misspelled key kept for compatibility with tools parsing this output
+                jw.Add("OldestAncesterTime").Add(f.OldestAncestorTime);
+                jw.Add("FileCreationTime").Add(f.FileCreationTime);
+                jw.Add("EpochNumber").Add(f.EpochNumber);
+                if (f.DbOwnershipStartTime != FileMetaData.UnknownDbOwnershipStartTime) jw.Add("DbOwnershipStartTime").Add(f.DbOwnershipStartTime);
+                if (f.DataFileProvenance != 0) jw.Add("DataFileProvenance").Add(DataFileProvenance.ToDebugString(f.DataFileProvenance));
+                jw.Add("FileChecksum").Add(Convert.ToHexString(f.FileChecksum));
+                jw.Add("FileChecksumFuncName").Add(f.FileChecksumFuncName);
+                if (f.Temperature != Temperature.Unknown) jw.Add("temperature").Add(((int)f.Temperature).ToString(CultureInfo.InvariantCulture));
+                if (f.OldestBlobFileNumber != FileMetaData.InvalidBlobFileNumber) jw.Add("OldestBlobFile").Add(f.OldestBlobFileNumber);
+                if (f.Temperature != Temperature.Unknown) jw.Add("Temperature").Add((int)f.Temperature);
+                jw.Add("TailSize").Add(f.TailSize);
+                jw.Add("UserDefinedTimestampsPersisted").Add(f.UserDefinedTimestampsPersisted);
+                if (f.FileOpenMetadata.Length > 0) jw.Add("FileOpenMetadataSize").Add(f.FileOpenMetadata.Length);
+                jw.EndArrayedObject();
+            }
+            jw.EndArray();
+        }
+        if (e.BlobFileAdditions.Count > 0)
+        {
+            jw.Add("BlobFileAdditions");
+            jw.StartArray();
+            foreach (BlobFileAddition a in e.BlobFileAdditions)
+            {
+                jw.StartArrayedObject();
+                jw.Add("BlobFileNumber").Add(a.BlobFileNumber).Add("TotalBlobCount").Add(a.TotalBlobCount).Add("TotalBlobBytes").Add(a.TotalBlobBytes)
+                    .Add("ChecksumMethod").Add(a.ChecksumMethod).Add("ChecksumValue").Add(Convert.ToHexString(a.ChecksumValue));
+                jw.EndArrayedObject();
+            }
+            jw.EndArray();
+        }
+        if (e.BlobFileGarbages.Count > 0)
+        {
+            jw.Add("BlobFileGarbages");
+            jw.StartArray();
+            foreach (BlobFileGarbage g in e.BlobFileGarbages)
+            {
+                jw.StartArrayedObject();
+                jw.Add("BlobFileNumber").Add(g.BlobFileNumber).Add("GarbageBlobCount").Add(g.GarbageBlobCount).Add("GarbageBlobBytes").Add(g.GarbageBlobBytes);
+                jw.EndArrayedObject();
+            }
+            jw.EndArray();
+        }
+        if (e.WalAdditions.Count > 0)
+        {
+            jw.Add("WalAdditions");
+            jw.StartArray();
+            foreach (WalAddition w in e.WalAdditions)
+            {
+                jw.StartArrayedObject();
+                jw.Add("LogNumber").Add(w.LogNumber).Add("SyncedSizeInBytes").Add(w.SyncedSizeInBytes ?? ulong.MaxValue);
+                jw.EndArrayedObject();
+            }
+            jw.EndArray();
+        }
+        if (e.IsWalDeletion)
+        {
+            jw.Add("WalDeletion");
+            jw.StartObject();
+            jw.Add("LogNumber").Add(e.WalDeletionBefore);
+            jw.EndObject();
+        }
+        jw.Add("ColumnFamily").Add((ulong)e.ColumnFamily);
+        if (e.ColumnFamilyAddName is not null) jw.Add("ColumnFamilyAdd").Add(e.ColumnFamilyAddName);
+        if (e.IsColumnFamilyDrop) jw.Add("ColumnFamilyDrop").Add("");
+        if (e.IsInAtomicGroup) jw.Add("AtomicGroup").Add((ulong)e.RemainingEntries);
+        if (e.FullHistoryTsLow is { Length: > 0 } ts) jw.Add("FullHistoryTsLow").Add(ToolText.ToString(ts, hex));
+        if (e.LastCompactedManifestFileSize is ulong lcm) jw.Add("LastCompactedManifestFileSize").Add(lcm);
+        if (e.CommittedOptionsFileNumber is ulong cof) jw.Add("CommittedOptionsFileNumber").Add(cof);
+        jw.EndObject();
+        return jw.ToString();
     }
 
     private void DumpWal()

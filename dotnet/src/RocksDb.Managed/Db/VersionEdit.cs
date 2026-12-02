@@ -74,6 +74,10 @@ public enum NewFileCustomTag : uint
     TailSize = 15,
     UserDefinedTimestampsPersisted = 16,
     FileOpenMetadata = 17,
+    /// <summary>db_ownership_start_time (length-prefixed varint64); written only when known.</summary>
+    DbOwnershipStartTime = 18,
+    /// <summary>data_file_provenance (length-prefixed varint32); written only when non-zero.</summary>
+    DataFileProvenance = 19,
 
     /// <summary>If this bit is set on an unknown custom tag, opening the DB must fail.</summary>
     CustomTagNonSafeIgnoreMask = 1 << 6,
@@ -179,6 +183,20 @@ public sealed class VersionEdit
     {
         NewFiles.Add(new NewFileEntry(level, meta));
         if (LastSequence is not ulong last || meta.LargestSeqno > last) LastSequence = meta.LargestSeqno;
+    }
+
+    /// <summary>
+    /// Port of VersionEdit::AddExistingFile: re-adds a file that is already in the LSM under the same file number (a
+    /// move to another level, paired with <see cref="DeleteFile"/>), preserving all of its persisted metadata
+    /// (in-memory state starts fresh, <see cref="FileMetaData.Clone"/>). <paramref name="provenanceFlagsToSet"/> are
+    /// <see cref="RocksDb.Managed.DataFileProvenance"/> flag bits recording what is happening to the file (0 for none).
+    /// </summary>
+    public void AddExistingFile(int level, FileMetaData f, uint provenanceFlagsToSet)
+    {
+        System.Diagnostics.Debug.Assert((provenanceFlagsToSet & RocksDb.Managed.DataFileProvenance.OriginMask) == 0);
+        FileMetaData added = f.Clone();
+        added.DataFileProvenance = f.DataFileProvenance | provenanceFlagsToSet;
+        AddFile(level, added);
     }
 
     public void AddColumnFamily(string name) => ColumnFamilyAddName = name;
@@ -380,6 +398,17 @@ public sealed class VersionEdit
         {
             Coding.PutVarint32(dst, (uint)NewFileCustomTag.FileOpenMetadata);
             Coding.PutLengthPrefixedSlice(dst, f.FileOpenMetadata);
+        }
+        if (f.DbOwnershipStartTime != FileMetaData.UnknownDbOwnershipStartTime)
+        {
+            PutCustomVarint64(dst, NewFileCustomTag.DbOwnershipStartTime, f.DbOwnershipStartTime);
+        }
+        if (f.DataFileProvenance != 0)
+        {
+            Coding.PutVarint32(dst, (uint)NewFileCustomTag.DataFileProvenance);
+            Span<byte> tmp = stackalloc byte[Coding.MaxVarint32Length];
+            int n = Coding.EncodeVarint32(tmp, f.DataFileProvenance);
+            Coding.PutLengthPrefixedSlice(dst, tmp[..n]);
         }
         Coding.PutVarint32(dst, (uint)NewFileCustomTag.Terminate);
     }
@@ -754,6 +783,14 @@ public sealed class VersionEdit
                     break;
                 case NewFileCustomTag.FileOpenMetadata:
                     f.FileOpenMetadata = field.ToArray();
+                    break;
+                case NewFileCustomTag.DbOwnershipStartTime:
+                    if (!Coding.GetVarint64(ref field, out t)) return "invalid DB ownership start time";
+                    f.DbOwnershipStartTime = t;
+                    break;
+                case NewFileCustomTag.DataFileProvenance:
+                    if (!Coding.GetVarint32(ref field, out uint provenance)) return "invalid data file provenance";
+                    f.DataFileProvenance = provenance;
                     break;
                 default:
                     if ((customTag & (uint)NewFileCustomTag.CustomTagNonSafeIgnoreMask) != 0)

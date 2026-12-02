@@ -218,6 +218,8 @@ public sealed class Audit4ResidualsTests
                      "status={code=256;subcode=0;severity=0;message=;};",
                      "status={code=0;subcode=300;severity=0;message=;};",
                      "status={code=0;subcode=0;severity=256;message=;};",
+                     // In uint8 range but outside the enums (upstream #15562).
+                     "status={code=255;subcode=14;severity=4;message=4142;};",
                      "internal_stats={output_level_stats={counts=1:4294967296;};};",
                  })
         {
@@ -229,11 +231,11 @@ public sealed class Audit4ResidualsTests
 
         // The limits themselves parse (and unknown fields are ignored: ignore_unknown_options).
         CompactionServiceResult r = CompactionServiceFormat.ReadResult(Wire(
-            "output_level=2147483647;status={code=255;subcode=14;severity=4;message=4142;};some_future_field={a=1;b={c=2}};"
+            "output_level=2147483647;status={code=15;subcode=19;severity=4;message=4142;};some_future_field={a=1;b={c=2}};"
             + "internal_stats={output_level_stats={counts=-2147483648:7;};has_proximal_level_output=true;};"));
         Assert.AreEqual(int.MaxValue, r.OutputLevel);
-        Assert.AreEqual(255, (int)r.StatusCode);
-        Assert.AreEqual(14, (int)r.StatusSubCode);
+        Assert.AreEqual(StatusCode.ColumnFamilyDropped, r.StatusCode);
+        Assert.AreEqual(StatusSubCode.CompactionAborted, r.StatusSubCode);
         Assert.AreEqual((byte)4, r.StatusSeverity);
         Assert.AreEqual("AB", r.StatusMessage);
         Assert.AreEqual(int.MinValue, r.OutputLevelStats.Counts[0]);

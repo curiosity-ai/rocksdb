@@ -44,7 +44,15 @@ public enum CompactionThreadPriority : byte
 /// <param name="OutputLevel">Output level.</param>
 public sealed record CompactionServiceJobInfo(string DbName, string DbId, string DbSessionId, uint ColumnFamilyId, string ColumnFamilyName, ulong JobId,
     CompactionThreadPriority Priority, CompactionReason CompactionReason, bool IsFullCompaction, bool IsManualCompaction, bool BottommostLevel,
-    int BaseInputLevel, int OutputLevel);
+    int BaseInputLevel, int OutputLevel)
+{
+    /// <summary>
+    /// CompactionServiceJobInfo::merge_before_filter: the job requests
+    /// <see cref="CompactionFilterMergeOrder.MergeBeforeFilter"/>. Such jobs are only scheduled when
+    /// <see cref="CompactionService.SupportsMergeBeforeFilter"/> is true; the worker must use a filter with that order.
+    /// </summary>
+    public bool MergeBeforeFilter { get; init; }
+}
 
 /// <summary>Answer of <see cref="CompactionService.ScheduleAsync"/> (rocksdb::CompactionServiceScheduleResponse).</summary>
 /// <param name="ScheduledJobId">An id of the scheduled job, unique across DBs and sessions, passed back to <see cref="CompactionService.WaitAsync"/>.</param>
@@ -96,6 +104,15 @@ public abstract class CompactionService
     /// <summary>Waits for a scheduled job and returns its status and the worker's serialized result; the default runs it locally.</summary>
     public virtual ValueTask<CompactionServiceWaitResult> WaitAsync(string scheduledJobId, CancellationToken cancellationToken) =>
         ValueTask.FromResult(new CompactionServiceWaitResult(CompactionServiceJobStatus.UseLocal, null));
+
+    /// <summary>
+    /// Port of CompactionService::SupportsMergeBeforeFilter: whether the service can run compactions whose filter uses
+    /// <see cref="CompactionFilterMergeOrder.MergeBeforeFilter"/> (default false: such compactions run locally). When
+    /// true, the workers must be configured with a filter of the same order (a managed worker, or native RocksDB 11.14+);
+    /// a worker that declines the order or returns no acknowledgment of it (an older worker) makes the compaction fall
+    /// back to local before any output is installed. Must be cheap and stable; it is called without the DB mutex.
+    /// </summary>
+    public virtual bool SupportsMergeBeforeFilter => false;
 
     /// <summary>Cancels the jobs being waited for (called when the DB shuts down background work).</summary>
     public virtual void CancelAwaitingJobs()

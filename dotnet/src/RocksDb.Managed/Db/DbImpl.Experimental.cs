@@ -76,7 +76,7 @@ internal sealed partial class DbImpl
                 foreach (FileMetaData f in l0)
                 {
                     edit.DeleteFile(0, f.FileNumber);
-                    edit.AddFile(targetLevel, f.Clone());
+                    edit.AddExistingFile(targetLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
                 }
             }
             if (edit.NewFiles.Count == 0) return;

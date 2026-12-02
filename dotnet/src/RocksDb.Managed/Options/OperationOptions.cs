@@ -239,4 +239,25 @@ public sealed class CompactRangeOptions
     /// (CompactRangeOptions::full_history_ts_low); only allowed for a full-range compaction.
     /// </summary>
     public ReadOnlyMemory<byte>? FullHistoryTsLow { get; set; }
+
+    /// <summary>
+    /// CompactRangeOptions::skip_missing_blob_files: discard values that reference blob files absent from each
+    /// compaction's input version. A lost value becomes a deletion at its original sequence number and timestamp. Wide
+    /// entities keep their available columns and become deletions only when no column remains; if the default column is
+    /// lost but other columns survive, <c>Get</c> returns an empty value and <c>GetEntity</c> the surviving columns.
+    /// <para>
+    /// This deliberately discards unavailable data. It is meant for offline repair after best-efforts recovery (for
+    /// example <see cref="DbOptions.BestEffortsRecovery"/>), which can leave table files referencing blob files that are
+    /// gone. Legacy BlobDB (TTL blob indexes) is not repaired. The check uses blob indexes and version metadata, so blob
+    /// files that are missing on disk while their metadata is still present are not detected. Compaction filters,
+    /// merges and blob garbage collection can still read blob payloads and fail.
+    /// </para>
+    /// <para>
+    /// Applies only to this CompactRange call. The selected table files are rewritten (no trivial moves), including the
+    /// bottommost files even when <see cref="BottommostLevelCompaction"/> is <c>Skip</c>; the bottommost pass skips the
+    /// files this call already wrote. The repair runs locally, bypassing <see cref="DbOptions.CompactionService"/>.
+    /// FIFO compaction fails with NotSupported. Default false.
+    /// </para>
+    /// </summary>
+    public bool SkipMissingBlobFiles { get; set; }
 }

@@ -40,8 +40,8 @@ internal sealed class BlobFileMetaData
     /// The blob part of VersionBuilder (db/version_builder.cc: ApplyBlobFileAddition, ApplyBlobFileGarbage, the
     /// LinkSst/UnlinkSst bookkeeping, GetMinOldestBlobFileNumber and SaveBlobFilesTo / AddBlobFileIfNeeded): applies the
     /// blob additions and garbage of <paramref name="edit"/> (may be null) to <paramref name="baseFiles"/> and links the
-    /// table files of the resulting version (<paramref name="levels"/>). Blob files older than the oldest blob file that
-    /// still has linked table files are dropped, as are files without linked table files whose blobs are all garbage.
+    /// table files of the resulting version (<paramref name="levels"/>). Blob files older than the oldest blob file a
+    /// table file references are dropped, as are files without linked table files whose blobs are all garbage.
     /// Throws Corruption for inconsistent edits. Returns the blob files ordered by number.
     /// </summary>
     public static BlobFileMetaData[] Build(IReadOnlyList<BlobFileMetaData> baseFiles, VersionEdit? edit, IReadOnlyList<IReadOnlyList<FileMetaData>> levels)
@@ -78,7 +78,9 @@ internal sealed class BlobFileMetaData
         }
         if (state.Count == 0) return [];
 
-        // LinkSst: every table file links to its oldest blob file (if that file is known).
+        // LinkSst: every table file links to its oldest blob file (if that file is known). The oldest blob file number
+        // is taken over all retained table files (SaveSSTFilesTo's min_oldest_blob_file_num, upstream #15538), also
+        // those whose oldest blob file is missing from the version: a later blob file they may reference is kept.
         Dictionary<ulong, List<ulong>>? linked = null;
         ulong minOldest = ulong.MaxValue;
         for (int l = 0; l < levels.Count; l++)
@@ -87,22 +89,23 @@ internal sealed class BlobFileMetaData
             for (int i = 0; i < files.Count; i++)
             {
                 ulong b = files[i].OldestBlobFileNumber;
-                if (b == FileMetaData.InvalidBlobFileNumber || !state.ContainsKey(b)) continue;
+                if (b == FileMetaData.InvalidBlobFileNumber) continue;
+                if (b < minOldest) minOldest = b;
+                if (!state.ContainsKey(b)) continue;
                 linked ??= new Dictionary<ulong, List<ulong>>();
                 if (!linked.TryGetValue(b, out List<ulong>? list)) linked[b] = list = new List<ulong>();
                 list.Add(files[i].FileNumber);
-                if (b < minOldest) minOldest = b;
             }
         }
-        // No blob file with linked table files: no valid blob files at all.
-        if (linked is null) return [];
+        // No table file references a blob file: no valid blob files at all.
+        if (minOldest == ulong.MaxValue) return [];
 
         var result = new List<BlobFileMetaData>(state.Count);
         foreach ((ulong number, var s) in state)
         {
             if (number < minOldest) continue;
             ulong[] ssts = [];
-            if (linked.TryGetValue(number, out List<ulong>? list))
+            if (linked is not null && linked.TryGetValue(number, out List<ulong>? list))
             {
                 list.Sort();
                 ssts = list.ToArray();

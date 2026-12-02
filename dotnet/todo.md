@@ -534,3 +534,36 @@ Still open from this round:
 - [ ] ArenaSlabPool trimming under memory pressure (a held 128 MiB content slab: 285 MiB idle RSS against native's 136 MiB)
 - [ ] Not ported: sync_file_range errors (ignored), strict_bytes_per_sync (parsed only); first stats_dump at open; flush_started memory_usage
 - [ ] Mosaik side (reported, not changed): 128 MiB content arena overfills the write buffer manager below ~3 GB available; flush thread dies on non-NoSpace background errors and flushes only the default family; Dispose / iterator errors escape on the managed build; empty-value stream deserializer; tracker version key can go backwards; MigrateDatabases vs the tracker family; overridden low-resource file-opening threads; database-wide properties summed per family
+
+## Upstream v11.14.0 catch-up (2026-12-02)
+
+Table layer (docs/validation.md "Upstream 11.14.0 catch-up: table layer (ee13e2a64..v11.14.0)"):
+
+- [x] ea5db0c14 (#15556): BlockBuilder limits the fv8 common prefix to each user key; the managed reader already compares full keys in affected blocks; detection ported (DEBUG test hooks); db_etc3_test CommonKeyPrefix* ported; affected blocks written by native 11.12 read correctly (compat)
+- [x] 8437f701c (#15589): partitioned prefix filter MultiGet with out-of-domain keys (managed was not affected; regression test)
+- [x] 75e965d2a (#15514): CreateColumnFamily runs the table factory validation of DB::Open
+- [x] 78eb4900c (#15586): not applicable (no external or read-only table factories)
+- [x] 8fd33c2fa (#14968): tools and docs only; parallel compression with a custom index is already single-threaded
+- [ ] Optional perf: a prefix-optimized seek for fv8 blocks (strip the target prefix once instead of reconstructing each probed restart key); it would then need the #15556 detection at block load
+- [ ] DBIter does not record NUMBER_OF_RESEEKS_IN_ITERATION
+
+## Upstream v11.14.0 catch-up (2026-12-02) — file metadata
+
+- [x] 9d3733d9d: MANIFEST tags 18 / 19 (DB ownership start time, data file provenance), `DataFileProvenance` / `DataFileOrigin` on live file metadata, creation times recorded by the table builder (SstFileWriter, WAL recovery, repair), ingestion / import keep carried times, `RejectTooOldFile`, FIFO TTL of ingested files, temperature copy, ldb `manifest_dump --json`
+- [x] 3993edbf3: secondary keeps its view while a newly switched-to MANIFEST does not list a column family's files yet
+- [x] 9bfe67777: `Logging/JsonWriter` escaping, non-finite numbers as null
+- [ ] 6bc72c508 not applicable (no compaction resume); `temperature_updated_from_file_system` never set (no `UpdateManifestForFilesState`); no mock DB clock for ownership times
+
+## Upstream v11.14.0 catch-up (2026-12-02) — compaction, blob, options
+
+See docs/validation.md "Upstream 11.14.0 catch-up: compaction, blob and options (ee13e2a64..v11.14.0)".
+
+- [x] #15517 merge-before-filter compaction (`CompactionFilterMergeOrder`, `CompactionFilter.MergeOrder`, remote handshake via `CompactionService.SupportsMergeBeforeFilter`)
+- [x] #15552 SetOptions skips requests that change no option value (also fixes double options losing changes below 1e-6)
+- [x] #15482 a blob direct write file whose seal failed is kept and fails every later flush of its generation; #15483 already correct (space limit counted at the flush commit), documented on `EnableBlobDirectWrite`
+- [x] #15538 `CompactRangeOptions.SkipMissingBlobFiles` (MissingBlobRepairIterator), VersionBuilder oldest-blob fix, history GC keeps timestamps of blob-referencing outputs
+- [x] #15562 out-of-range statuses in a remote compaction result are rejected
+- [ ] READ Env thread pool (#15576): no READ pool; `CompactionThreadPriority` keeps `User` = 3 (upstream `Env::Priority` now has `READ` = 3, `USER` = 4)
+- [ ] Multi-scan parallel prefetched-block decompression on a bounded executor (#15409, experimental)
+- [ ] Experimental live tuning (#15563) and the trace analyzer library API (#15561, #15564; no managed trace analyzer)
+- [ ] `SkipMissingBlobFiles` in a db_stress-like soak (upstream added a db_stress flag)

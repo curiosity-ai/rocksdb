@@ -91,6 +91,8 @@ internal sealed partial class DbImpl
                     Temperature = f.Temperature,
                     OldestAncestorTime = f.OldestAncestorTime,
                     FileCreationTime = f.FileCreationTime,
+                    DbOwnershipStartTime = f.DbOwnershipStartTime,
+                    DataFileProvenance = DataFileProvenance.Decode(f.DataFileProvenance),
                     FileChecksum = f.FileChecksum,
                     FileChecksumFuncName = f.FileChecksumFuncName,
                 });

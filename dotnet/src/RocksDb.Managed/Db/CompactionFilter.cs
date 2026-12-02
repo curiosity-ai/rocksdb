@@ -51,6 +51,37 @@ public enum CompactionFilterDecision : byte
 }
 
 /// <summary>
+/// Port of rocksdb::CompactionFilter::MergeOrder (include/rocksdb/compaction_filter.h): how a compaction filter
+/// interacts with the merge operator during compaction. See <see cref="CompactionFilter.MergeOrder"/>.
+/// </summary>
+public enum CompactionFilterMergeOrder : byte
+{
+    /// <summary>
+    /// (Default) Merge operands are offered to the filter individually before the merge operator combines them. Results
+    /// of merging are not offered to the filter in the same compaction.
+    /// </summary>
+    FilterBeforeMerge = 0,
+
+    /// <summary>
+    /// The merge operator runs first and the filter sees its results. Merging only combines a key's entries that are
+    /// among the inputs of the current compaction (and not across snapshot boundaries); data in files outside the
+    /// compaction is not visible to the merge or the filter. So:
+    /// <list type="bullet">
+    /// <item>If the inputs include the key's base (a Put or a tombstone), or the compaction is bottommost and no older
+    /// entries for the key remain, the full merge result is offered as <see cref="CompactionFilterValueType.Value"/> or
+    /// <see cref="CompactionFilterValueType.WideColumnEntity"/>.</item>
+    /// <item>Otherwise, the key's operands in the inputs are offered as <see cref="CompactionFilterValueType.MergeOperand"/>:
+    /// combined into one by partial merge when possible, or individually if partial merge declines or there is only
+    /// one. The base and any older operands outside the compaction are not seen.</item>
+    /// </list>
+    /// Results changed by the filter are not merged again in the same compaction. Only applies to compaction (not flush
+    /// or recovery). Filters that implement only <see cref="CompactionFilter.Filter"/> or
+    /// <see cref="CompactionFilter.FilterV3"/> also work.
+    /// </summary>
+    MergeBeforeFilter = 1,
+}
+
+/// <summary>
 /// CONTRACT (phase 2). Application hook that can drop or rewrite entries during compaction. Port of the
 /// FilterV2 surface of rocksdb::CompactionFilter (include/rocksdb/compaction_filter.h), reshaped for spans:
 /// outputs are written to caller-provided <see cref="IBufferWriter{T}"/>s instead of <c>std::string*</c>.
@@ -140,6 +171,28 @@ public abstract class CompactionFilter
     /// </summary>
     public virtual bool IgnoreSnapshots => true;
 
+    /// <summary>
+    /// Port of GetMergeOrder: the merge order this filter requires. Must return the same value for the lifetime of the
+    /// filter; it is read concurrently and without the DB mutex, so it must be cheap and must not call into the DB.
+    /// <para>Notes on <see cref="CompactionFilterMergeOrder.MergeBeforeFilter"/>:</para>
+    /// <list type="bullet">
+    /// <item>A merge result is offered to the filter only if none of its operands is visible to any snapshot. Plain
+    /// values are still offered regardless of snapshots, as with the default order.</item>
+    /// <item><see cref="CompactionFilterDecision.Purge"/> on a value or entity is treated as
+    /// <see cref="CompactionFilterDecision.Remove"/> (an ordinary Delete), because SingleDelete is incompatible with Merge
+    /// history. Do not use SingleDelete on affected keys, even after switching back to the default order.</item>
+    /// <item><see cref="CompactionFilterDecision.Purge"/> and <see cref="CompactionFilterDecision.ChangeWideColumnEntity"/>
+    /// are not supported for <see cref="CompactionFilterValueType.MergeOperand"/> and fail the compaction
+    /// (NotSupported).</item>
+    /// <item>How operands are grouped into partial results can differ between compactions, and SST files keep no record
+    /// of earlier groupings, so filter decisions must be correct for any grouping.</item>
+    /// <item>Not supported with user-defined timestamps or WritePrepared / WriteUnprepared transactions: DB open and
+    /// column family creation reject these configurations.</item>
+    /// <item>Filter wrappers must forward this value from the wrapped filter.</item>
+    /// </list>
+    /// </summary>
+    public virtual CompactionFilterMergeOrder MergeOrder => CompactionFilterMergeOrder.FilterBeforeMerge;
+
     /// <summary>The NotSupported message of CompactionJob::SetupAndValidateCompactionFilter and BuildTable.</summary>
     internal const string IgnoreSnapshotsFalseMessage = "CompactionFilter::IgnoreSnapshots() = false is not supported anymore.";
 }
@@ -211,6 +264,85 @@ public abstract class CompactionFilterFactory
     /// </summary>
     public virtual bool ShouldFilterTableFileCreation(TableFileCreationReason reason) =>
         ShouldFilterTableFileCreation(isFlush: reason != TableFileCreationReason.Compaction);
+
+    /// <summary>
+    /// Port of CompactionFilterFactory::GetMergeOrder: the merge order of the filters this factory creates. Every non-null
+    /// filter it creates must return the same <see cref="CompactionFilter.MergeOrder"/>; otherwise the compaction fails
+    /// with InvalidArgument. A null filter means no filtering for that compaction, which is allowed with either order.
+    /// Same stability and concurrency requirements as <see cref="CompactionFilter.MergeOrder"/>.
+    /// <para>
+    /// With <see cref="CompactionFilterMergeOrder.MergeBeforeFilter"/>,
+    /// <see cref="ShouldFilterTableFileCreation(TableFileCreationReason)"/> must return false for every reason other than
+    /// Compaction (checked at DB open and column family creation): flushes and recovery see only part of a key's history.
+    /// </para>
+    /// </summary>
+    public virtual CompactionFilterMergeOrder MergeOrder => CompactionFilterMergeOrder.FilterBeforeMerge;
+}
+
+/// <summary>
+/// The merge-order checks of options/options_helper.cc and db/compaction/compaction_job.cc (#15517):
+/// GetCompactionFilterMergeOrder, DeclaresMergeBeforeFilter, ValidateCompactionFilterOptions and
+/// MergeBeforeFilterTransactionError. Callers must not hold the DB mutex (the properties are application code).
+/// </summary>
+internal static class CompactionFilterMergeOrders
+{
+    /// <summary>The NotSupported message of SetupAndValidateCompactionFilter for a snapshot checker or timestamps.</summary>
+    public const string UnsupportedConfigurationMessage = "Merge-before-filter does not support SnapshotChecker, timestamps, or stacked BlobDB";
+
+    /// <summary>The NotSupported message for a WritePrepared / WriteUnprepared transaction DB.</summary>
+    public const string TransactionErrorMessage = "Merge-before-filter does not support WritePrepared or WriteUnprepared transactions";
+
+    /// <summary>SupportsMergeBeforeFilter(TableFileCreationReason): merge-before-filter runs only in compaction.</summary>
+    private static bool SupportsMergeBeforeFilter(TableFileCreationReason reason) => reason == TableFileCreationReason.Compaction;
+
+    private static readonly TableFileCreationReason[] s_allReasons =
+        [TableFileCreationReason.Flush, TableFileCreationReason.Compaction, TableFileCreationReason.Recovery, TableFileCreationReason.Misc];
+
+    /// <summary>
+    /// GetCompactionFilterMergeOrder: the order of <paramref name="filter"/> and <paramref name="factory"/> (the factory's
+    /// when given). Throws InvalidArgument when a non-null filter and the factory disagree, or when merge-before-filter is
+    /// used outside compaction.
+    /// </summary>
+    public static CompactionFilterMergeOrder Get(CompactionFilter? filter, CompactionFilterFactory? factory, TableFileCreationReason reason)
+    {
+        CompactionFilterMergeOrder filterOrder = filter?.MergeOrder ?? CompactionFilterMergeOrder.FilterBeforeMerge;
+        CompactionFilterMergeOrder order = filterOrder;
+        if (factory is not null)
+        {
+            order = factory.MergeOrder;
+            if (filter is not null && filterOrder != order) ThrowHelper.InvalidArgument("Compaction filter/factory merge order mismatch");
+        }
+        if (order == CompactionFilterMergeOrder.MergeBeforeFilter && !SupportsMergeBeforeFilter(reason))
+        {
+            ThrowHelper.InvalidArgument("Merge-before-filter is supported only during compaction");
+        }
+        return order;
+    }
+
+    /// <summary>DeclaresMergeBeforeFilter: whether the direct filter or the factory declares merge-before-filter.</summary>
+    public static bool Declares(ColumnFamilyOptions options) =>
+        options.CompactionFilter?.MergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter
+        || options.CompactionFilterFactory?.MergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter;
+
+    /// <summary>
+    /// ValidateCompactionFilterOptions (DB open, column family creation): a merge-before-filter factory must not filter
+    /// non-compaction table files, and user-defined timestamps are not supported.
+    /// </summary>
+    public static void Validate(ColumnFamilyOptions options)
+    {
+        if (!Declares(options)) return;
+        if (options.CompactionFilterFactory is { MergeOrder: CompactionFilterMergeOrder.MergeBeforeFilter } factory)
+        {
+            foreach (TableFileCreationReason reason in s_allReasons)
+            {
+                if (!SupportsMergeBeforeFilter(reason) && factory.ShouldFilterTableFileCreation(reason))
+                {
+                    ThrowHelper.InvalidArgument("Merge-before-filter factory selects non-compaction creation");
+                }
+            }
+        }
+        if (options.Comparator is { TimestampSize: not 0 }) ThrowHelper.NotSupported("Merge-before-filter does not support user-defined timestamps");
+    }
 }
 
 /// <summary>

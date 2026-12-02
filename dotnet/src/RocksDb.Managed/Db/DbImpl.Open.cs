@@ -192,6 +192,7 @@ internal sealed partial class DbImpl
     {
         // ---- descriptors (DB::Open requires the default CF; we add it with default options when omitted) ----
         ValidateWriteModeOptions(Options, columnFamilies);
+        foreach (ColumnFamilyDescriptor d in columnFamilies) ValidateCompactionFilterOptions(d.Options);
         foreach (ColumnFamilyDescriptor d in columnFamilies) ValidateTableOptions(d.Options); // ValidateOptionsByTable
         var descriptors = new Dictionary<string, ColumnFamilyOptions>(StringComparer.Ordinal);
         foreach (ColumnFamilyDescriptor d in columnFamilies)
@@ -556,7 +557,7 @@ internal sealed partial class DbImpl
                     foreach (FileMetaData f in files)
                     {
                         edit.DeleteFile(fromLevel, f.FileNumber);
-                        edit.AddFile(toLevel, f.Clone());
+                        edit.AddExistingFile(toLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
                     }
                 }
                 --toLevel;
@@ -625,6 +626,16 @@ internal sealed partial class DbImpl
                 throw new RocksDbException(StatusCode.Corruption, re.Message + "  The file " + manifestPath + " may be corrupted.", StatusSubCode.None, re);
             ExceptionDispatchInfo.Capture(re).Throw();
         }
+    }
+
+    /// <summary>
+    /// ValidateCompactionFilterOptions + MergeBeforeFilterTransactionError (DBImpl::Open, CreateColumnFamilyImpl; #15517):
+    /// rejects merge-before-filter configurations that would fail the first compaction. Called without the DB mutex.
+    /// </summary>
+    private void ValidateCompactionFilterOptions(ColumnFamilyOptions options)
+    {
+        CompactionFilterMergeOrders.Validate(options);
+        if (_seqPerBatch && CompactionFilterMergeOrders.Declares(options)) ThrowHelper.NotSupported(CompactionFilterMergeOrders.TransactionErrorMessage);
     }
 
     /// <summary>

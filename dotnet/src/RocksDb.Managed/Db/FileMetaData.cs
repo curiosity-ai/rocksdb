@@ -24,6 +24,8 @@ public sealed class FileMetaData
     public const ulong FileNumberMask = 0x3FFFFFFFFFFFFFFF;
     public const ulong UnknownOldestAncestorTime = 0;
     public const ulong UnknownFileCreationTime = 0;
+    /// <summary>kUnknownDbOwnershipStartTime.</summary>
+    public const ulong UnknownDbOwnershipStartTime = 0;
     public const ulong UnknownEpochNumber = 0;
     /// <summary>kReservedEpochNumberForFileIngestedBehind.</summary>
     public const ulong ReservedEpochNumberForFileIngestedBehind = 1;
@@ -46,7 +48,22 @@ public sealed class FileMetaData
     public Temperature Temperature { get; set; } = Temperature.Unknown;
     public ulong OldestBlobFileNumber { get; set; } = InvalidBlobFileNumber;
     public ulong OldestAncestorTime { get; set; } = UnknownOldestAncestorTime;
+    /// <summary>
+    /// Unix time when the file's contents were built (by flush or compaction, in this DB or another, or by
+    /// SstFileWriter). Preserved when the file is moved between levels or copied to another temperature.
+    /// </summary>
     public ulong FileCreationTime { get; set; } = UnknownFileCreationTime;
+    /// <summary>
+    /// db_ownership_start_time (kDbOwnershipStartTime): unix time when this DB began holding this physical file (this
+    /// file number). Persisted in the MANIFEST only; <see cref="UnknownDbOwnershipStartTime"/> if unknown.
+    /// </summary>
+    public ulong DbOwnershipStartTime { get; set; } = UnknownDbOwnershipStartTime;
+    /// <summary>
+    /// data_file_provenance (kDataFileProvenance): how this DB got the file's contents and what has happened to the
+    /// file since, packed as described by <see cref="RocksDb.Managed.DataFileProvenance"/> (bits it does not decode are
+    /// preserved when the record is carried over). 0 = unknown. Persisted in the MANIFEST only.
+    /// </summary>
+    public uint DataFileProvenance { get; set; }
     public ulong EpochNumber { get; set; } = UnknownEpochNumber;
     /// <summary>Raw file checksum bytes (empty = unknown).</summary>
     public byte[] FileChecksum { get; set; } = [];
@@ -156,6 +173,14 @@ public sealed class FileMetaData
         if (props.TailStartOffset == 0 && !containNoDataBlocks) return 0;
         return props.TailStartOffset <= fileSize ? fileSize - props.TailStartOffset : 0;
     }
+
+    /// <summary>
+    /// FileMetaData::TryGetDbOwnershipStartTime: <see cref="DbOwnershipStartTime"/> if recorded, else the file creation
+    /// time (for files recorded by older versions that was the ingestion, import or temperature-copy time for files that
+    /// arrived that way, and the creation time for files built by this DB).
+    /// </summary>
+    internal ulong TryGetDbOwnershipStartTime() =>
+        DbOwnershipStartTime != UnknownDbOwnershipStartTime ? DbOwnershipStartTime : FileCreationTime;
 
     /// <summary>PackFileNumberAndPathId.</summary>
     public ulong PackedNumberAndPathId => PackFileNumberAndPathId(FileNumber, PathId);

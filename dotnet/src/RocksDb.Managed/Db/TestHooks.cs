@@ -34,6 +34,18 @@ internal static class TestHooks
         s_any = false;
         s_spanHooks.Clear();
         s_anySpan = false;
+        s_intHooks.Clear();
+        s_anyInt = false;
+#endif
+    }
+
+    /// <summary>Whether a callback is installed for <paramref name="name"/> (always false in release builds).</summary>
+    public static bool IsSet(string name)
+    {
+#if DEBUG
+        return s_any && s_hooks.ContainsKey(name);
+#else
+        return false;
 #endif
     }
 
@@ -70,6 +82,33 @@ internal static class TestHooks
     {
 #if DEBUG
         if (s_anySpan && s_spanHooks.TryGetValue(name, out SpanCallback? a)) a(data);
+#endif
+    }
+
+    /// <summary>A callback that may inspect or modify an integer (TEST_SYNC_POINT_CALLBACK with a size_t* argument).</summary>
+    public delegate void IntCallback(ref int value);
+
+#if DEBUG
+    private static readonly ConcurrentDictionary<string, IntCallback> s_intHooks = new(StringComparer.Ordinal);
+    private static volatile bool s_anyInt;
+#endif
+
+    /// <summary>Installs (or with null removes) the integer callback for <paramref name="name"/>. DEBUG builds only.</summary>
+    public static void SetInt(string name, IntCallback? callback)
+    {
+#if DEBUG
+        if (callback is null) s_intHooks.TryRemove(name, out _);
+        else s_intHooks[name] = callback;
+        s_anyInt = !s_intHooks.IsEmpty;
+#endif
+    }
+
+    /// <summary>Runs the integer callback registered for <paramref name="name"/>, if any (TEST_SYNC_POINT_CALLBACK).</summary>
+    [Conditional("DEBUG")]
+    public static void InvokeInt(string name, ref int value)
+    {
+#if DEBUG
+        if (s_anyInt && s_intHooks.TryGetValue(name, out IntCallback? a)) a(ref value);
 #endif
     }
 }

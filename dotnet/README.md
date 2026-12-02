@@ -23,7 +23,7 @@ Contents: [Status and compatibility](#status-and-compatibility) |
 
 ## Status and compatibility
 
-The reference implementation is RocksDB **11.14** (`main` in this repository). Native compatibility is tested against
+The reference implementation is RocksDB **11.14.0** (the upstream v11.14.0 release, merged into this repository). Native compatibility is tested against
 the `RocksDB` NuGet package (rocksdb-sharp), which bundles `librocksdb` **11.12**.
 
 "Byte-identical" means that for the same input and options, the managed port writes exactly the bytes native RocksDB
@@ -570,6 +570,21 @@ Console.WriteLine(db.GetProperty(DbProperties.NumFilesAtLevelPrefix + "6"));   /
 string? stats = db.GetProperty(DbProperties.Stats);                             // native-format stats dump
 ```
 
+### Merge-before-filter compaction and missing blob repair
+
+By default a compaction filter sees each merge operand before the merge operator runs. A filter or factory can set
+`MergeOrder` to `CompactionFilterMergeOrder.MergeBeforeFilter`, and compaction then merges first and filters the
+result (upstream 11.14, `GetMergeOrder`). A filter and its factory must declare the same order. Flush cannot use this
+order, so a factory that filters flushes is rejected. User-defined timestamps and WritePrepared / WriteUnprepared
+transactions are rejected at open or when the column family is created. Such compactions use a `CompactionService`
+only when the service sets `SupportsMergeBeforeFilter` to true. The worker then confirms the order it applied, and the
+compaction falls back to local if it does not.
+
+`CompactRangeOptions.SkipMissingBlobFiles` is an offline repair for a DB whose table files reference blob files that
+are gone, for example after `DbOptions.BestEffortsRecovery`. The call rewrites the selected files. A value whose blob
+file is missing from the version becomes a deletion. A wide-column entity keeps its surviving columns. The repair
+always runs locally, and FIFO compaction fails with NotSupported.
+
 ### Transactions
 
 `OptimisticTransactionDatabase` validates at commit time, either serially or in parallel (the upstream default).
@@ -891,7 +906,11 @@ using (SstFileWriter writer = db.CreateSstFileWriter(db.DefaultColumnFamily))   
 
 // ...and ingest it atomically (the file is placed at the lowest level it fits; also works with native SSTs).
 // Several files may overlap: later files in the list win. IngestBehind = true back-fills below existing data.
-db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true });
+// RejectTooOldFile refuses a file created longer ago than periodic_compaction_seconds (FIFO: ttl).
+db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true, RejectTooOldFile = true });
+// Every live file records how the DB got it and since when the DB holds it (MANIFEST metadata).
+LiveFileMetadata ingested = db.GetLiveFilesMetadata()[0];
+Console.WriteLine($"{ingested.DataFileProvenance.Origin} at {ingested.DbOwnershipStartTime}");   // Ingestion at <unix time>
 
 // Replace a whole key range atomically: existing keys in ["bulk:", "bulk;") disappear in the same step as the new
 // file appears (EXPERIMENTAL atomic_replace_range; requires SnapshotConsistency = false).
@@ -1164,7 +1183,9 @@ the write stall, blob and block-cache (entry stats) properties; unknown names, a
 return null. `TryGetIntProperty` / `GetIntProperty` / `TryGetAggregatedIntProperty` compute numeric properties without a
 string. `KeyMayExist`, `GetApproximateSizes` (also into a `Span<ulong>`), `GetApproximateMemTableStats`,
 `GetLiveFilesMetadata` (also refilling a caller's list), `VisitLiveFiles` (each file as a `LiveFileInfo` ref struct,
-nothing allocated) and `GetPropertiesOfAllTables` are also available. `ColumnFamilies` returns a cached read-only
+nothing allocated) and `GetPropertiesOfAllTables` are also available; each live file carries its creation time and,
+since 11.14, `DbOwnershipStartTime` and `DataFileProvenance` (origin: flush, compaction, ingestion or import, plus
+whether it was moved between levels, copied for a temperature change or recorded by repair). `ColumnFamilies` returns a cached read-only
 snapshot.
 
 `PerfContext` explains the cost of single operations on the calling thread, like upstream's perf context:
@@ -1394,6 +1415,9 @@ Not ported yet (tracked in [todo.md](todo.md)):
 - Not ported yet: a flush-time compaction filter (`CompactionFilterFactory.ShouldFilterTableFileCreation(isFlush: true)`)
   is not applied with a transaction snapshot checker (WritePrepared / WriteUnprepared) or to column families with
   `PersistUserDefinedTimestamps = false`; the `OnIOError` listener call of the MANIFEST size check on close.
+- Not ported yet (upstream 11.14): the `READ` Env thread pool (`CompactionThreadPriority` keeps the 11.13 values),
+  parallel decompression of prefetched multi-scan blocks, experimental live tuning, and the trace analyzer library API
+  (use the native `trace_analyzer` on managed traces).
 
 - `PerfContext` / `IOStatsContext`: the per-level counters (`EnablePerLevelPerfContext`), the mutex and CPU-time
   metrics and the per-temperature I/O counters are not ported; the metrics that are updated are listed in

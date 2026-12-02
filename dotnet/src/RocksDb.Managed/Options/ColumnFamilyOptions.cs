@@ -445,6 +445,16 @@ public sealed class ColumnFamilyOptions : PersistedOptions<ColumnFamilyOptions>
     /// (like upstream v1, blob files of a crashed DB that were not registered by a flush are not recovered: the WAL
     /// references them but they are not part of any version).
     /// <para>
+    /// An <see cref="DbOptions.SstFileManager"/> max allowed space is a soft limit for direct-write blob files: their
+    /// bytes are already on disk when a file is sealed, so the seal and the write or flush that triggered it succeed, the
+    /// file is kept, and the flush that registers it then stops writes with a SpaceLimit background error. A
+    /// direct-write blob file is counted only once a flush registers it, so usage can exceed the limit by up to about
+    /// <see cref="BlobFileSize"/> * <see cref="BlobDirectWritePartitions"/> for each memtable not flushed yet. Blob files
+    /// written by flush or compaction instead fail that job and are deleted. If sealing a direct-write blob file fails
+    /// (an I/O error on its footer), the file is kept and every later flush of the memtables referencing it fails with
+    /// that error.
+    /// </para>
+    /// <para>
     /// Compatibility: an OPTIONS file with this option and DBs holding blob references written this way need RocksDB 11.x
     /// with blob direct write (librocksdb 11.12 has it; older releases reject the option). Default false. Immutable.
     /// </para>
@@ -614,6 +624,13 @@ public sealed class ColumnFamilyOptions : PersistedOptions<ColumnFamilyOptions>
     {
         var c = new ColumnFamilyOptions();
         c.CopyFrom(this);
+        // CopyFrom goes through the OPTIONS-file text, which rounds doubles to 6 decimals: copy them exactly.
+        c.MemtablePrefixBloomSizeRatio = MemtablePrefixBloomSizeRatio;
+        c.ExperimentalMempurgeThreshold = ExperimentalMempurgeThreshold;
+        c.ReadTriggeredCompactionThreshold = ReadTriggeredCompactionThreshold;
+        c.MaxBytesForLevelMultiplier = MaxBytesForLevelMultiplier;
+        c.BlobGarbageCollectionAgeCutoff = BlobGarbageCollectionAgeCutoff;
+        c.BlobGarbageCollectionForceThreshold = BlobGarbageCollectionForceThreshold;
         c._comparator = _comparator;
         c._mergeOperator = _mergeOperator;
         c._prefixExtractor = _prefixExtractor;

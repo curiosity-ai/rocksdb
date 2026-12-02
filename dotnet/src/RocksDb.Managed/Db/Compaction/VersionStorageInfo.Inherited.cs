@@ -292,11 +292,13 @@ internal sealed partial class VersionStorageInfo
         _bottommostFilesMarkedForCompaction.Clear();
         BottommostFilesMarkThreshold = DbFormat.MaxSequenceNumber;
         if (AllowIngestBehind) return;
-        // If a file's creation time is larger than creation_time_ub, it is too new to be marked for compaction.
-        long creationTimeUb = 0;
+        // If this DB began holding a file later than ownership_start_time_ub, it is too new to be marked for compaction.
+        // (Measuring from when the DB took the file rather than from file creation means a file ingested with old
+        // contents still gets the delay.)
+        long ownershipStartTimeUb = 0;
         uint delay = _options.BottommostFileCompactionDelay;
         bool needsDelay = delay > 0;
-        if (needsDelay) creationTimeUb = NowSeconds() - delay;
+        if (needsDelay) ownershipStartTimeUb = NowSeconds() - delay;
         Comparator ucmp = Icmp.UserComparator;
         int tsSize = ucmp.TimestampSize;
         bool fullHistoryTsLowSet = FullHistoryTsLow is { Length: > 0 };
@@ -322,17 +324,17 @@ internal sealed partial class VersionStorageInfo
                 {
                     _bottommostFilesMarkedForCompaction.Add((level, f));
                 }
-                else if (creationTimeUb > 0)
+                else if (ownershipStartTimeUb > 0)
                 {
-                    long creationTime = (long)f.FileCreationTime;
-                    if (creationTime == (long)FileMetaData.UnknownFileCreationTime || creationTime <= creationTimeUb)
+                    long ownershipStartTime = (long)f.TryGetDbOwnershipStartTime();
+                    if (ownershipStartTime == (long)FileMetaData.UnknownDbOwnershipStartTime || ownershipStartTime <= ownershipStartTimeUb)
                     {
                         _bottommostFilesMarkedForCompaction.Add((level, f));
                     }
                     // else: too new; tried again the next time this method runs (new version, compaction picked,
                     // snapshot released, periodic trigger).
                 }
-                // else: creation_time_ub <= 0, all files are too new to be marked for compaction.
+                // else: ownership_start_time_ub <= 0, all files are too new to be marked for compaction.
             }
             else
             {

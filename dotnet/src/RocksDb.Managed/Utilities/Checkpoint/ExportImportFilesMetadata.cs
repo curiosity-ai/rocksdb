@@ -23,4 +23,10 @@ public sealed class ImportColumnFamilyOptions
     /// copied.
     /// </summary>
     public bool MoveFiles { get; init; }
+    /// <summary>
+    /// reject_too_old_file: like <see cref="IngestExternalFileOptions.RejectTooOldFile"/>, judging each file by the
+    /// <see cref="LiveFileMetadata.FileCreationTime"/> of the import metadata, or the file's own creation time property
+    /// when the metadata has none. If any file is rejected, the import fails with InvalidArgument. Default false.
+    /// </summary>
+    public bool RejectTooOldFile { get; init; }
 }
