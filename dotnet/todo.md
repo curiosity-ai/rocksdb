@@ -534,3 +534,17 @@ Still open from this round:
 - [ ] ArenaSlabPool trimming under memory pressure (a held 128 MiB content slab: 285 MiB idle RSS against native's 136 MiB)
 - [ ] Not ported: sync_file_range errors (ignored), strict_bytes_per_sync (parsed only); first stats_dump at open; flush_started memory_usage
 - [ ] Mosaik side (reported, not changed): 128 MiB content arena overfills the write buffer manager below ~3 GB available; flush thread dies on non-NoSpace background errors and flushes only the default family; Dispose / iterator errors escape on the managed build; empty-value stream deserializer; tracker version key can go backwards; MigrateDatabases vs the tracker family; overridden low-resource file-opening threads; database-wide properties summed per family
+
+## Upstream v11.14.0 catch-up (2026-12-02) — compaction, blob, options
+
+See docs/validation.md "Upstream 11.14.0 catch-up: compaction, blob and options (ee13e2a64..v11.14.0)".
+
+- [x] #15517 merge-before-filter compaction (`CompactionFilterMergeOrder`, `CompactionFilter.MergeOrder`, remote handshake via `CompactionService.SupportsMergeBeforeFilter`)
+- [x] #15552 SetOptions skips requests that change no option value (also fixes double options losing changes below 1e-6)
+- [x] #15482 a blob direct write file whose seal failed is kept and fails every later flush of its generation; #15483 already correct (space limit counted at the flush commit), documented on `EnableBlobDirectWrite`
+- [x] #15538 `CompactRangeOptions.SkipMissingBlobFiles` (MissingBlobRepairIterator), VersionBuilder oldest-blob fix, history GC keeps timestamps of blob-referencing outputs
+- [x] #15562 out-of-range statuses in a remote compaction result are rejected
+- [ ] READ Env thread pool (#15576): no READ pool; `CompactionThreadPriority` keeps `User` = 3 (upstream `Env::Priority` now has `READ` = 3, `USER` = 4)
+- [ ] Multi-scan parallel prefetched-block decompression on a bounded executor (#15409, experimental)
+- [ ] Experimental live tuning (#15563) and the trace analyzer library API (#15561, #15564; no managed trace analyzer)
+- [ ] `SkipMissingBlobFiles` in a db_stress-like soak (upstream added a db_stress flag)
