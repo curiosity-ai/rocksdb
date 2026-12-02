@@ -105,7 +105,7 @@ internal static class FlushJob
             CreationTime = cfd.Options.CompactionStyle == CompactionStyle.Fifo ? now : oldestAncestorTime,
             OldestKeyTime = oldestKeyTime,
             NewestKeyTime = now, // FlushJob::WriteLevel0Table: current_time /* newest_key_time */
-            FileCreationTime = now,
+            // rocksdb.file.creation.time: the builder reads the clock when it finishes the file.
         };
 
         var meta = new FileMetaData
@@ -113,6 +113,10 @@ internal static class FlushJob
             FileNumber = fileNumber,
             EpochNumber = epochNumber,
             FileCreationTime = now,
+            // FlushJob::WriteLevel0Table / WriteLevel0TableForRecovery: the DB starts holding the file now; it was built
+            // by a flush (also for the flushes of WAL data during open and repair).
+            DbOwnershipStartTime = now,
+            DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Flush),
             OldestAncestorTime = oldestAncestorTime,
             NewestKeyTime = now,
             // FlushJob::WriteLevel0Table: meta_.temperature = default_write_temperature.

@@ -40,7 +40,15 @@ internal sealed class ImportColumnFamilyJob
         public bool UserDefinedTimestampsPersisted = true;
         public ulong NumEntries;
         public TableProperties? Properties;
+        /// <summary>When the file was linked or copied into the DB (FileMetaData::db_ownership_start_time); 0 = unknown.</summary>
+        public ulong DbOwnershipStartTime;
     }
+
+    /// <summary>
+    /// CarriedImportTime: a time carried by an imported file, from its import metadata (e.g. the exporting DB's MANIFEST)
+    /// when known, else from the file's table properties (0 if unknown in both).
+    /// </summary>
+    private static ulong CarriedImportTime(ulong fromMetadata, ulong fromTableProperties) => fromMetadata != 0 ? fromMetadata : fromTableProperties;
 
     public ImportColumnFamilyJob(DbImpl db, ColumnFamilyData cfd, ImportColumnFamilyOptions options, IReadOnlyList<ExportImportFilesMetadata> metadatas)
     {
@@ -75,6 +83,12 @@ internal sealed class ImportColumnFamilyJob
                 if (f.Smallest.Length < DbFormat.InternalKeyFooterSize || f.Largest.Length < DbFormat.InternalKeyFooterSize)
                 {
                     ThrowHelper.Corruption("File has corrupted keys");
+                }
+                if (_options.RejectTooOldFile)
+                {
+                    TableProperties props = f.Properties ?? new TableProperties();
+                    ExternalFileTimes.CheckNotTooOld(path, CarriedImportTime(fm.FileCreationTime, props.FileCreationTime), props, ExternalFileTimes.Now(),
+                        _cfd.Options, _db);
                 }
                 perCf.Add(f);
                 if (smallest is null || icmp.Compare(smallest, f.Smallest) > 0) smallest = f.Smallest;
@@ -111,6 +125,7 @@ internal sealed class ImportColumnFamilyJob
                         // Stricter than upstream (which neither syncs the linked file nor the directory here): as in
                         // ExternalSstFileIngestionJob::Prepare, the exporter may never have synced the file.
                         _fs.SyncFile(inside);
+                        f.DbOwnershipStartTime = ExternalFileTimes.Now();
                         continue;
                     }
                     catch (RocksDbException e) when (e.Code == StatusCode.NotSupported)
@@ -120,6 +135,7 @@ internal sealed class ImportColumnFamilyJob
                 }
                 f.InternalPath = inside;
                 await _db.CopyFileAsync(f.ExternalPath, inside, 0, synchronous, ct).ConfigureAwait(false);
+                f.DbOwnershipStartTime = ExternalFileTimes.Now();
             }
         }
         // Stricter than upstream: the directory entries of the new files are made durable before the MANIFEST edit that
@@ -134,7 +150,7 @@ internal sealed class ImportColumnFamilyJob
     /// </summary>
     public VersionEdit Run(out ulong largestSeqno)
     {
-        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong now = ExternalFileTimes.Now();
         var edit = new VersionEdit { ColumnFamily = _cfd.Id };
         // CreateColumnFamilyWithImport: edit->MarkForegroundOperation().
         edit.MarkForegroundOperation();
@@ -149,6 +165,11 @@ internal sealed class ImportColumnFamilyJob
             {
                 LiveFileMetadata src = f.Source;
                 if (src.Level < 0 || src.Level >= numLevels) ThrowHelper.InvalidArgument("Invalid level " + src.Level + " for imported file " + src.Name);
+                // Keep the times carried by the import metadata, else by the file's table properties (capped at now).
+                ExternalFileTimes.Resolve(f.ExternalPath,
+                    CarriedImportTime(src.FileCreationTime, f.Properties?.FileCreationTime ?? 0),
+                    CarriedImportTime(src.OldestAncestorTime, f.Properties?.CreationTime ?? 0),
+                    now, _db, out ulong fileCreationTime, out ulong oldestAncestorTime);
                 var meta = new FileMetaData
                 {
                     FileNumber = f.FileNumber,
@@ -159,8 +180,11 @@ internal sealed class ImportColumnFamilyJob
                     SmallestSeqno = src.SmallestSeqno,
                     LargestSeqno = src.LargestSeqno,
                     Temperature = src.Temperature,
-                    OldestAncestorTime = now,
-                    FileCreationTime = now,
+                    OldestAncestorTime = oldestAncestorTime,
+                    FileCreationTime = fileCreationTime,
+                    // The export metadata's ownership fields describe the source DB: this DB records its own.
+                    DbOwnershipStartTime = f.DbOwnershipStartTime,
+                    DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Import),
                     EpochNumber = src.EpochNumber,
                     UniqueId = f.UniqueId,
                     TailSize = f.TailSize,

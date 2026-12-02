@@ -426,8 +426,8 @@ public sealed class Audit4TableReaderTests
 
     /// <summary>
     /// SstFileWriter::Open's TableBuilderOptions and SstFileWriterPropertiesCollector: version 2, global seqno 0,
-    /// db_id "SST Writer", creation_time / oldest_key_time / file_creation_time 0 (so "rocksdb.file.creation.time" is
-    /// not written), every key at sequence number 0; BlockBasedTableBuilder::Add's entry counters.
+    /// db_id "SST Writer", creation_time / oldest_key_time 0, file_creation_time set by the builder when it finishes the
+    /// file (since 11.14), every key at sequence number 0; BlockBasedTableBuilder::Add's entry counters.
     /// </summary>
     [TestMethod]
     public void SstFileWriterProperties()
@@ -455,7 +455,7 @@ public sealed class Audit4TableReaderTests
         Assert.AreEqual("SST Writer", p.DbId);
         Assert.AreEqual(0UL, p.CreationTime);
         Assert.AreEqual(0UL, p.OldestKeyTime);
-        Assert.AreEqual(0UL, p.FileCreationTime, "SstFileWriter::Open passes file_creation_time = 0");
+        Assert.AreNotEqual(0UL, p.FileCreationTime, "since 11.14 the builder records the time it finished the file");
         // Rep::next_file_number starts at 1 and the session id lives as long as the writer.
         Assert.AreEqual(1UL, p.OriginalFileNumber);
         using (SstFileWriter w = NewWriter(fs))

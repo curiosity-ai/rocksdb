@@ -546,3 +546,10 @@ Table layer (docs/validation.md "Upstream 11.14.0 catch-up: table layer (ee13e2a
 - [x] 8fd33c2fa (#14968): tools and docs only; parallel compression with a custom index is already single-threaded
 - [ ] Optional perf: a prefix-optimized seek for fv8 blocks (strip the target prefix once instead of reconstructing each probed restart key); it would then need the #15556 detection at block load
 - [ ] DBIter does not record NUMBER_OF_RESEEKS_IN_ITERATION
+
+## Upstream v11.14.0 catch-up (2026-12-02) — file metadata
+
+- [x] 9d3733d9d: MANIFEST tags 18 / 19 (DB ownership start time, data file provenance), `DataFileProvenance` / `DataFileOrigin` on live file metadata, creation times recorded by the table builder (SstFileWriter, WAL recovery, repair), ingestion / import keep carried times, `RejectTooOldFile`, FIFO TTL of ingested files, temperature copy, ldb `manifest_dump --json`
+- [x] 3993edbf3: secondary keeps its view while a newly switched-to MANIFEST does not list a column family's files yet
+- [x] 9bfe67777: `Logging/JsonWriter` escaping, non-finite numbers as null
+- [ ] 6bc72c508 not applicable (no compaction resume); `temperature_updated_from_file_system` never set (no `UpdateManifestForFilesState`); no mock DB clock for ownership times

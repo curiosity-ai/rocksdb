@@ -41,7 +41,9 @@ internal sealed class FifoCompactionPicker : CompactionPicker
             {
                 FileMetaData f = levelFiles[i];
                 // FileMetaData::TryGetNewestKeyTime, else the oldest ancestor time (the table property upstream; the
-                // MANIFEST field, falling back to the file creation time, here).
+                // MANIFEST field here), else the file creation time (since 11.14 upstream too: e.g. a file written by
+                // SstFileWriter; every key in a file was written no later than its contents were built).
+                // CheckExternalFileNotTooOld (reject_too_old_file) mirrors this estimate.
                 ulong estNewestKeyTime = f.NewestKeyTime != 0 ? f.NewestKeyTime
                     : f.OldestAncestorTime != 0 ? f.OldestAncestorTime : f.FileCreationTime;
                 if (estNewestKeyTime == 0 || estNewestKeyTime >= currentTime - ttl) break;

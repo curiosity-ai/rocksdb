@@ -147,6 +147,12 @@ public sealed class ManifestReplayer
     private bool _hasLogNumber, _hasNextFile, _hasLastSequence;
     private readonly PointInTimeTracker? _pit;
 
+    /// <summary>
+    /// The edits applied so far set a log number, a next file number and a last sequence number, so
+    /// <see cref="CurrentState"/> does not fail for want of them (VersionEditHandler::CheckIterationResult).
+    /// </summary>
+    internal bool HasRequiredFields => _hasLogNumber && _hasNextFile && _hasLastSequence;
+
     /// <summary>Point-in-time replay found missing or corrupted files (VersionEditHandlerPointInTime::HasMissingFiles).</summary>
     public bool HasMissingFiles => _pit?.HasMissingFiles ?? false;
 

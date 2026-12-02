@@ -556,7 +556,7 @@ internal sealed partial class DbImpl
                     foreach (FileMetaData f in files)
                     {
                         edit.DeleteFile(fromLevel, f.FileNumber);
-                        edit.AddFile(toLevel, f.Clone());
+                        edit.AddExistingFile(toLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
                     }
                 }
                 --toLevel;

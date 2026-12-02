@@ -250,6 +250,10 @@ internal sealed partial class DbImpl
                     OldestBlobFileNumber = f.OldestBlobFileNumber,
                     OldestAncestorTime = f.OldestAncestorTime,
                     FileCreationTime = f.FileCreationTime,
+                    // ProcessKeyValueCompactionWithCompactionService: the remote worker wrote the file on this DB's
+                    // behalf; treat it like a local compaction output (by the worker's clock, as its file_creation_time).
+                    DbOwnershipStartTime = f.FileCreationTime,
+                    DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Compaction),
                     EpochNumber = f.EpochNumber,
                     FileChecksum = f.FileChecksum,
                     FileChecksumFuncName = f.FileChecksumFuncName,

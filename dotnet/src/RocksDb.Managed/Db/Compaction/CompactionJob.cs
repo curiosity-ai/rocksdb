@@ -1264,7 +1264,6 @@ internal sealed class CompactionJob
             DbHostId = _db.Identity.HostId,
             CreationTime = oldestAncestor,
             TargetFileSize = _c.MaxOutputFileSize,
-            FileCreationTime = now,
             NewestKeyTime = newestKeyTime,
             // proximal_after_seqno_ /*last_level_inclusive_max_seqno_threshold*/ (CompactionJob::OpenCompactionOutputFile).
             LastLevelInclusiveMaxSeqnoThreshold = _proximalAfterSeqno,
@@ -1288,6 +1287,10 @@ internal sealed class CompactionJob
             OldestAncestorTime = oldestAncestor,
             NewestKeyTime = newestKeyTime,
             FileCreationTime = now,
+            // OpenCompactionOutputFile: the DB starts holding the output when it is created, not when the compaction
+            // finishes.
+            DbOwnershipStartTime = now,
+            DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Compaction),
             Temperature = _c.GetOutputTemperature(_out.IsProximalLevel),
             // user_defined_timestamps_persisted (persist_user_defined_timestamps): the outputs strip timestamps too.
             UserDefinedTimestampsPersisted = !_cfd.TimestampsInMemtableOnly,
