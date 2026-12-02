@@ -999,7 +999,9 @@ internal sealed partial class DbImpl
                 bool bottom = thread == CompactionThread.Bottom;
                 // ProcessKeyValueCompactionWithCompactionService (no snapshot checker support in remote compaction).
                 bool startedEventLogged = !c.SupportsPerKeyPlacement; // else deferred by OnCompactionStarted
-                if (Options.CompactionService is { } service && checker is null)
+                // A missing blob file repair runs locally: remote workers rebuild their input version from the MANIFEST
+                // and do not receive the repair policy (upstream #15538).
+                if (Options.CompactionService is { } service && checker is null && !c.SkipMissingBlobFiles)
                 {
                     if (!startedEventLogged)
                     {
@@ -1406,6 +1408,10 @@ internal sealed partial class DbImpl
         CompactionStyle style = cfd.Options.CompactionStyle;
         if (options.ChangeLevel && style == CompactionStyle.Fifo) ThrowHelper.NotSupported("FIFO compaction does not support change_level.");
         if (style == CompactionStyle.None) ThrowHelper.NotSupported("Compaction style None does not support CompactRange");
+        if (options.SkipMissingBlobFiles && style == CompactionStyle.Fifo)
+        {
+            ThrowHelper.NotSupported("FIFO compaction does not support missing blob file repair.");
+        }
         ThrowIfManualCompactionPaused();
 
         // CompactRangeInternal: update full_history_ts_low if it's set.
@@ -1565,11 +1571,12 @@ internal sealed partial class DbImpl
                         }
                         // bottommost level intra-level compaction
                         bool hasFilter = cfd.Options.CompactionFilter is not null || cfd.Options.CompactionFilterFactory is not null;
-                        if ((options.BottommostLevelCompaction == BottommostLevelCompaction.IfHaveCompactionFilter && hasFilter)
+                        if (options.SkipMissingBlobFiles
+                            || (options.BottommostLevelCompaction == BottommostLevelCompaction.IfHaveCompactionFilter && hasFilter)
                             || options.BottommostLevelCompaction is BottommostLevelCompaction.ForceOptimized or BottommostLevelCompaction.Force)
                         {
                             // Use `next_file_number` as `max_file_num_to_ignore` to avoid rewriting newly compacted files
-                            // when it is kForceOptimized or kIfHaveCompactionFilter with compaction filter set.
+                            // during repair, kForceOptimized, or kIfHaveCompactionFilter with compaction filter set.
                             ulong ignore = options.BottommostLevelCompaction == BottommostLevelCompaction.Force ? ulong.MaxValue : nextFileNumber;
                             await RunManualCompactionAsync(cfd, finalOutputLevel, finalOutputLevel, options, begin, end, true, ignore,
                                 synchronous, cancellationToken).ConfigureAwait(false);
@@ -1697,7 +1704,7 @@ internal sealed partial class DbImpl
                     {
                         c = cfd.CompactionState.Picker.PickCompactionForCompactRange(cfd.Current.Storage, inputLevel, outputLevel,
                             options.MaxSubcompactions, beginKey, endKey, out compactionEnd, out conflict, maxFileNumToIgnore,
-                            disallowTrivialMove || options.TrimTs is not null, options.TargetPathId);
+                            disallowTrivialMove || options.TrimTs is not null || options.SkipMissingBlobFiles, options.TargetPathId);
                     }
                     if (!conflict)
                     {
@@ -1712,6 +1719,7 @@ internal sealed partial class DbImpl
                         {
                             c.BlobGarbageCollectionPolicy = options.BlobGarbageCollectionPolicy;
                             c.TrimTs = options.TrimTs;
+                            c.SkipMissingBlobFiles = options.SkipMissingBlobFiles;
                             c.MaxSubcompactions = options.MaxSubcompactions;
                             c.BlobGarbageCollectionAgeCutoffOverride = options.BlobGarbageCollectionAgeCutoff;
                             c.InputVersion = cfd.Current;

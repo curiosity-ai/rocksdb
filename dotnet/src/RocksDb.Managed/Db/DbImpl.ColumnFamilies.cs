@@ -29,6 +29,7 @@ internal sealed partial class DbImpl
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(options);
         VerifyNewColumnFamilyOptions?.Invoke(options);
+        ValidateCompactionFilterOptions(options);
         ColumnFamilyOptions opts = PrepareCfOptions(options);
         // CreateColumnFamiliesImpl (upstream #15514): also run the table factory checks of DB::Open
         // (ValidateOptionsByTable on the options as given), so that a column family that could not be reopened is not
@@ -152,7 +153,18 @@ internal sealed partial class DbImpl
         try
         {
             ulong number = Versions.NewFileNumber();
-            await file.WriteToDbDirectoryAsync(FileSystem, DbName, number, synchronous, ct).ConfigureAwait(false);
+            try
+            {
+                await file.WriteToDbDirectoryAsync(FileSystem, DbName, number, synchronous, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // options_file_stale_ = !s.ok() (#15552): the next SetOptions / SetDBOptions writes the file again even
+                // if it changes no option.
+                _optionsFileStale = true;
+                throw;
+            }
+            _optionsFileStale = false;
             var existing = new List<(ulong Number, string Name)>();
             foreach (string child in FileSystem.GetChildren(DbName))
             {

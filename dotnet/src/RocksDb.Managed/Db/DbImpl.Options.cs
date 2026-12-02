@@ -178,14 +178,23 @@ internal sealed partial class DbImpl
                 ThrowHelper.InvalidArgument("empty input");
             }
             ColumnFamilyOptions candidate = cfd.Options.Clone();
+            // MutableCFOptionsUnchangedByMap: a request that names an object option (a table factory field, the prefix
+            // extractor or the compression manager) is always applied in full, since setting one can change a shared
+            // object that a value comparison cannot see.
+            bool namesObjectOption = false;
             foreach (KeyValuePair<string, string> kv in list)
             {
-                if (TrySetTableOption(candidate, kv.Key, kv.Value)) continue;
+                if (TrySetTableOption(candidate, kv.Key, kv.Value))
+                {
+                    namesObjectOption = true;
+                    continue;
+                }
                 if (!IsMutableCfOptionName(kv.Key))
                 {
                     if (!candidate.IsKnownOption(kv.Key)) ThrowHelper.InvalidArgument("Unrecognized option: " + kv.Key);
                     ThrowHelper.InvalidArgument("Option not changeable: " + kv.Key);
                 }
+                if (kv.Key is "prefix_extractor" or "compression_manager") namesObjectOption = true;
                 try
                 {
                     candidate.SetOption(kv.Key, kv.Value, preserveUnknown: false);
@@ -195,12 +204,69 @@ internal sealed partial class DbImpl
                     throw RocksDbException.InvalidArgument("Error parsing " + kv.Key + ": " + e.Message);
                 }
             }
+            if (!namesObjectOption && SetOptionsIsNoOp(cfd, candidate))
+            {
+                LogInfo("SetOptions() on [1] column families, input option values are not changed, skipping updating.");
+                return;
+            }
             await ApplyColumnFamilyOptionsAsync(cfd, candidate, Describe(list), synchronous, ct).ConfigureAwait(false);
         }
         finally
         {
             _setOptionsLock.Release();
         }
+    }
+
+    /// <summary>
+    /// _optionsFileStale (DBImpl::options_file_stale_): the last OPTIONS file write failed, so the file can lag the
+    /// options in effect. SetOptions and SetDBOptions then apply (and write the file) even for a request that changes no
+    /// option. Set and cleared by <see cref="WriteOptionsFileAsync"/> under the OPTIONS file lock.
+    /// </summary>
+    private volatile bool _optionsFileStale;
+
+    /// <summary>
+    /// Port of ColumnFamilyData::SetOptionsIsNoOp + MutableCFOptionsUnchangedByMap (db/column_family.cc,
+    /// options/cf_options.cc, #15552): true when the column family is not dropped, the OPTIONS file is current, and
+    /// <paramref name="candidate"/> (the request parsed over the current options) changes no mutable option value. The
+    /// request must still pass the validation a full SetOptions runs, so it returns the same status: a validation
+    /// failure throws here like it would there. The seqno-to-time worker cannot fail to register in the port
+    /// (upstream's seqno_time_worker_stale_), and a managed SetOptions changes a single column family (no
+    /// options_install_pending_). REQUIRES: _setOptionsLock.
+    /// </summary>
+    private bool SetOptionsIsNoOp(ColumnFamilyData cfd, ColumnFamilyOptions candidate)
+    {
+        if (_optionsFileStale || cfd.Dropped) return false;
+        ColumnFamilyOptions current = cfd.Options;
+        foreach (string name in MutableCfOptionNames)
+        {
+            if (candidate.GetOption(name) != current.GetOption(name)) return false;
+        }
+        // MutableCFOptions::operator== compares doubles exactly; their OPTIONS-file text has only 6 decimals.
+        if (!MutableDoublesEqual(candidate, current)) return false;
+        // SetOptions() validates the resulting options, so a request that changes nothing must pass the same check.
+        ValidateMutableSizes(candidate);
+        ValidateCfOptions(Options, candidate);
+        return true;
+    }
+
+    /// <summary>The mutable double CF options compared exactly (their serialized form is rounded to 6 decimals).</summary>
+    private static bool MutableDoublesEqual(ColumnFamilyOptions a, ColumnFamilyOptions b) =>
+        a.MemtablePrefixBloomSizeRatio.Equals(b.MemtablePrefixBloomSizeRatio)
+        && a.ExperimentalMempurgeThreshold.Equals(b.ExperimentalMempurgeThreshold)
+        && a.ReadTriggeredCompactionThreshold.Equals(b.ReadTriggeredCompactionThreshold)
+        && a.MaxBytesForLevelMultiplier.Equals(b.MaxBytesForLevelMultiplier)
+        && a.BlobGarbageCollectionAgeCutoff.Equals(b.BlobGarbageCollectionAgeCutoff)
+        && a.BlobGarbageCollectionForceThreshold.Equals(b.BlobGarbageCollectionForceThreshold);
+
+    /// <summary>Copies the mutable double CF options exactly (the string copy of the other options rounds them).</summary>
+    private static void CopyMutableDoubles(ColumnFamilyOptions from, ColumnFamilyOptions to)
+    {
+        to.MemtablePrefixBloomSizeRatio = from.MemtablePrefixBloomSizeRatio;
+        to.ExperimentalMempurgeThreshold = from.ExperimentalMempurgeThreshold;
+        to.ReadTriggeredCompactionThreshold = from.ReadTriggeredCompactionThreshold;
+        to.MaxBytesForLevelMultiplier = from.MaxBytesForLevelMultiplier;
+        to.BlobGarbageCollectionAgeCutoff = from.BlobGarbageCollectionAgeCutoff;
+        to.BlobGarbageCollectionForceThreshold = from.BlobGarbageCollectionForceThreshold;
     }
 
     /// <summary>
@@ -254,6 +320,12 @@ internal sealed partial class DbImpl
                 candidate.SetOption(kv.Key, kv.Value, preserveUnknown: false);
                 changed.Add(kv);
             }
+            // A double change below the 6 decimals of the OPTIONS-file text (compared exactly like MutableCFOptions).
+            if (!MutableDoublesEqual(newOptions, current))
+            {
+                CopyMutableDoubles(newOptions, candidate);
+                if (changed.Count == 0) changed.Add(new KeyValuePair<string, string>("(double options)", "changed below 6 decimals"));
+            }
             foreach (KeyValuePair<string, string> kv in newOptions.TableOptions.ToOptionsList())
             {
                 if (current.TableOptions.GetOption(kv.Key) == kv.Value) continue;
@@ -271,7 +343,8 @@ internal sealed partial class DbImpl
             {
                 candidate.PrefixExtractor = newOptions.PrefixExtractor;
             }
-            if (changed.Count == 0) return;
+            // Nothing to change: skipped like a string request that changes no value, unless the OPTIONS file is stale.
+            if (changed.Count == 0 && (!_optionsFileStale || cfd.Dropped)) return;
             await ApplyColumnFamilyOptionsAsync(cfd, candidate, Describe(changed), synchronous, ct).ConfigureAwait(false);
         }
         finally
@@ -301,6 +374,7 @@ internal sealed partial class DbImpl
                     string? v = candidate.GetOption(name);
                     if (v is not null && v != live.GetOption(name)) live.SetOption(name, v, preserveUnknown: false);
                 }
+                CopyMutableDoubles(candidate, live);
                 live.PrefixExtractor = candidate.PrefixExtractor;
                 // The table options are replaced, not modified: running flushes and compactions keep the settings they
                 // started with (CloneTableFactoryForOptionsUpdate).
@@ -662,7 +736,7 @@ internal sealed partial class DbImpl
                 candidate.SetOption(kv.Key, kv.Value, preserveUnknown: false);
                 changed.Add(kv);
             }
-            if (changed.Count == 0) return;
+            if (changed.Count == 0 && !_optionsFileStale) return;
             await ApplyDbOptionsAsync(candidate, Describe(changed), synchronous, ct).ConfigureAwait(false);
         }
         finally
@@ -687,7 +761,8 @@ internal sealed partial class DbImpl
                     break;
                 }
             }
-            if (!anyChange)
+            // A stale OPTIONS file (see _optionsFileStale) is written again even if no DB option changes.
+            if (!anyChange && !_optionsFileStale)
             {
                 LogInfo("SetDBOptions(), input option value is not changed, skipping updating.");
                 return;

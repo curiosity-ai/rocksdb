@@ -268,6 +268,9 @@ internal static class FlushJob
     {
         if (cfd.Options.CompactionFilterFactory is not { } factory || !factory.ShouldFilterTableFileCreation(reason)) return null;
         CompactionFilter? filter = factory.CreateCompactionFilter(new CompactionFilterContext(false, false, cfd.Id, IsFlush: true) { Reason = reason });
+        // GetCompactionFilterMergeOrder (#15517): merge-before-filter is compaction-only, and the filter must agree with
+        // its factory. Flushes always filter before merging.
+        CompactionFilterMergeOrders.Get(filter, factory, reason);
         if (filter is not null && !filter.IgnoreSnapshots)
         {
             ThrowHelper.NotSupported(CompactionFilter.IgnoreSnapshotsFalseMessage);

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using RocksDb.Managed.Cache;
 using RocksDb.Managed.Db.Iterators;
@@ -108,11 +109,13 @@ internal sealed class CompactionJob
     /// worker running one subcompaction of the primary (CompactionServiceInput begin / end).
     /// </summary>
     internal static CompactionJob ForRange(DbImpl db, ColumnFamilyData cfd, Compaction compaction, ulong[] snapshots, Func<ulong> newFileNumber,
-        CancellationToken cancellation, byte[]? start, byte[]? end, string outputDirectory, ulong preserveTimeMinSeqnoFloor) =>
+        CancellationToken cancellation, byte[]? start, byte[]? end, string outputDirectory, ulong preserveTimeMinSeqnoFloor,
+        RemoteMergeOrderCheck remoteMergeOrder) =>
         new(db, cfd, compaction, snapshots, newFileNumber, cancellation, start, end, 0)
         {
             OutputDirectory = outputDirectory,
             PreserveTimeMinSeqnoFloor = preserveTimeMinSeqnoFloor,
+            RemoteMergeOrder = remoteMergeOrder,
         };
 
     /// <summary>
@@ -120,6 +123,12 @@ internal sealed class CompactionJob
     /// of a remote worker). Null for local compactions.
     /// </summary>
     internal string? OutputDirectory { get; init; }
+
+    /// <summary>
+    /// The merge order a remote worker job was asked for and its acknowledgment (CompactionServiceCompactionJob::
+    /// ValidateCompactionFilterMergeOrder, #15517). Null for local compactions. Shared with the subcompactions.
+    /// </summary>
+    internal RemoteMergeOrderCheck? RemoteMergeOrder { get; init; }
 
     /// <summary>A subcompaction of [<paramref name="start"/>, <paramref name="end"/>) (user keys, null = unbounded).</summary>
     private CompactionJob(DbImpl db, ColumnFamilyData cfd, Compaction compaction, ulong[] snapshots, Func<ulong> newFileNumber,
@@ -571,6 +580,7 @@ internal sealed class CompactionJob
                 EarliestWriteConflictSnapshot = EarliestWriteConflictSnapshot,
                 PreserveTimeMinSeqnoFloor = PreserveTimeMinSeqnoFloor,
                 OutputDirectory = OutputDirectory,
+                RemoteMergeOrder = RemoteMergeOrder,
                 JobId = JobId,
                 IoCounter = IoCounter,
             });
@@ -664,6 +674,32 @@ internal sealed class CompactionJob
             Stats.IterStats.Add(s.IterStats);
         }
         foreach (ulong n in garbageOrder) BlobFileGarbages.Add(new BlobFileGarbage(n, garbage[n].Count, garbage[n].Bytes));
+    }
+
+    /// <summary>
+    /// InstallCompactionResults: the blob garbage of the subcompaction. A repair omits the flows of blob files absent from
+    /// the input version (the version edit could not apply garbage to them).
+    /// </summary>
+    private void AddBlobGarbage(Blob.BlobGarbageMeter meter)
+    {
+        if (!_c.SkipMissingBlobFiles)
+        {
+            meter.AddGarbageTo(BlobFileGarbages);
+            return;
+        }
+        var all = new List<BlobFileGarbage>();
+        meter.AddGarbageTo(all);
+        int skipped = 0;
+        foreach (BlobFileGarbage g in all)
+        {
+            if (_c.InputStorage.GetBlobFileMetaData(g.BlobFileNumber) is null) skipped++;
+            else BlobFileGarbages.Add(g);
+        }
+        if (skipped != 0)
+        {
+            _db.LogInfo("[" + _cfd.Name + "] [JOB " + JobId.ToString(CultureInfo.InvariantCulture) + "] Repair omitted "
+                        + skipped.ToString(CultureInfo.InvariantCulture) + " garbage flows for blob files absent from the input Version");
+        }
     }
 
     /// <summary>Blob files written by the compaction (for the version edit).</summary>
@@ -775,6 +811,23 @@ internal sealed class CompactionJob
 
     private bool _notifyOnSubcompactionCompleted;
 
+    /// <summary>
+    /// The merge-order part of CompactionJob::SetupAndValidateCompactionFilter (#15517): the order of the configured filter,
+    /// or of the CF's factory and the filter it created. No filter means the default order. Merge-before-filter is not
+    /// supported with a snapshot checker or user-defined timestamps.
+    /// </summary>
+    private CompactionFilterMergeOrder SetupCompactionFilterMergeOrder(CompactionFilter? filter)
+    {
+        CompactionFilterFactory? factory = _c.Options.CompactionFilter is null ? _c.Options.CompactionFilterFactory : null;
+        CompactionFilterMergeOrder order = CompactionFilterMergeOrders.Get(filter, factory, TableFileCreationReason.Compaction);
+        if (filter is null) return CompactionFilterMergeOrder.FilterBeforeMerge;
+        if (order == CompactionFilterMergeOrder.MergeBeforeFilter && (SnapshotChecker is not null || _cfd.TimestampSize != 0))
+        {
+            ThrowHelper.NotSupported(CompactionFilterMergeOrders.UnsupportedConfigurationMessage);
+        }
+        return order;
+    }
+
     private async ValueTask RunSubcompactionCoreAsync(bool synchronous)
     {
         // BlockCacheLookupContext{kCompaction} of the compaction input reads (scoped to this async method).
@@ -786,7 +839,9 @@ internal sealed class CompactionJob
         ulong startCpuMicros = Env.ThreadCpuClock.CpuMicros();
         // CompactionJob::SetupAndValidateCompactionFilter (compaction_job.cc): before any input is opened.
         CompactionFilter? filter = _c.CreateCompactionFilter(_cfd.Id, _cfd.TableCache, _db);
+        CompactionFilterMergeOrder mergeOrder = SetupCompactionFilterMergeOrder(filter);
         if (filter is not null && !filter.IgnoreSnapshots) ThrowHelper.NotSupported(CompactionFilter.IgnoreSnapshotsFalseMessage);
+        RemoteMergeOrder?.Validate(filter, mergeOrder);
         // ProcessLocalKeyValueCompaction: NotifyOnSubcompactionBegin(sub_compact) right after the filter is validated
         // (skipped while shutting down and for a canceled manual compaction).
         _notifyOnSubcompactionCompleted = _db.NotifyOnSubcompactionBegin(_cfd, _c, this, _cancellation.IsCancellationRequested);
@@ -837,11 +892,19 @@ internal sealed class CompactionJob
                 _subEnd is null ? null : BoundaryKey(_subEnd, DbFormat.ValueTypeForSeek), _icmp);
         }
         // CompactionJob::ProcessKeyValueCompaction: a BlobCountingIterator measures the blob inflow when the input
-        // references blob files (DoesInputReferenceBlobFiles).
-        if (_c.DoesInputReferenceBlobFiles())
+        // references blob files (DoesInputReferenceBlobFiles), or may reference missing ones (repair).
+        if (_c.DoesInputReferenceBlobFiles() || _c.SkipMissingBlobFiles)
         {
             _blobGarbageMeter = new Blob.BlobGarbageMeter();
             input = new Blob.BlobCountingIterator(input, _blobGarbageMeter);
+        }
+        // CreateInputIterator: skip_missing_blob_files repairs references to blob files absent from the input version
+        // on top of the counted input, so the lost blobs leave the outflow.
+        Blob.MissingBlobRepairIterator? missingBlobRepair = null;
+        if (_c.SkipMissingBlobFiles)
+        {
+            missingBlobRepair = new Blob.MissingBlobRepairIterator(input, _c.InputStorage, _cfd.TimestampSize);
+            input = missingBlobRepair;
         }
         BlobBuilder = _db.CreateBlobFileBuilder(_cfd, _c.OutputLevel, BlobFileCreationReason.Compaction, JobId);
         bool enableGc = _c.EnableBlobGarbageCollection;
@@ -851,7 +914,10 @@ internal sealed class CompactionJob
         }
         MergeOperator? mergeOperator = _cfd.MergeOperator;
         ulong latestSnapshot = _snapshots.Length == 0 ? 0 : _snapshots[^1];
-        MergeHelper? merge = mergeOperator is null ? null : new MergeHelper(_icmp, mergeOperator, filter, latestSnapshot, _c.StartLevel);
+        MergeHelper? merge = mergeOperator is null ? null : new MergeHelper(_icmp, mergeOperator, filter, latestSnapshot, _c.StartLevel)
+        {
+            MergeOrder = mergeOrder,
+        };
         ulong earliestWriteConflict = EarliestWriteConflictSnapshot;
         if (merge is not null)
         {
@@ -867,6 +933,7 @@ internal sealed class CompactionJob
             SnapshotChecker = SnapshotChecker,
             JobSnapshot = JobSnapshot,
             PreserveSeqnoAfter = _preserveSeqnoAfter,
+            MissingBlobRepair = missingBlobRepair,
         };
         if (merge is not null) merge.BlobProcessor = _blob;
         try
@@ -925,7 +992,7 @@ internal sealed class CompactionJob
                     Stats.BytesWritten += a.TotalBlobBytes + Blob.BlobLogFormat.HeaderSize + Blob.BlobLogFormat.FooterSize;
                 }
             }
-            _blobGarbageMeter?.AddGarbageTo(BlobFileGarbages);
+            if (_blobGarbageMeter is not null) AddBlobGarbage(_blobGarbageMeter);
             VerifyOutputFiles(_lastLevelOutputs);
             if (_proximalOutputs is not null) VerifyOutputFiles(_proximalOutputs);
         }
@@ -1879,5 +1946,35 @@ internal sealed class CompactionJob
         }
         // Slow path: per-key callback.
         return _out.Partitioner!.ShouldPartition(_out.LastKeyForPartitioner!.WrittenSpan, userKey, _out.Builder!.FileSize) == PartitionerResult.Required;
+    }
+}
+
+/// <summary>
+/// The worker side of the remote merge-order handshake (CompactionServiceCompactionJob::ValidateCompactionFilterMergeOrder,
+/// #15517): compares the order the worker's filter actually uses with the primary's request before any input is
+/// processed, and records the acknowledgment (or the decline) for the result.
+/// </summary>
+internal sealed class RemoteMergeOrderCheck(bool requestedMergeBeforeFilter)
+{
+    /// <summary>CompactionServiceInput::merge_before_filter.</summary>
+    public bool RequestedMergeBeforeFilter { get; } = requestedMergeBeforeFilter;
+
+    /// <summary>CompactionServiceResult::merge_before_filter_version.</summary>
+    public ulong AppliedVersion { get; private set; }
+
+    /// <summary>CompactionServiceResult::merge_order_mismatch.</summary>
+    public bool Mismatch { get; private set; }
+
+    /// <summary>Throws NotSupported (and records the mismatch) when the worker's order differs from the request.</summary>
+    public void Validate(CompactionFilter? filter, CompactionFilterMergeOrder order)
+    {
+        // Without an active filter, both orders produce the same output.
+        bool actual = filter is null ? RequestedMergeBeforeFilter : order == CompactionFilterMergeOrder.MergeBeforeFilter;
+        if (actual != RequestedMergeBeforeFilter)
+        {
+            Mismatch = true;
+            ThrowHelper.NotSupported("Remote compaction filter order does not match the primary request");
+        }
+        AppliedVersion = actual ? CompactionServiceResult.MergeBeforeFilterVersionCurrent : 0;
     }
 }

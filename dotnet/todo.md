@@ -553,3 +553,17 @@ Table layer (docs/validation.md "Upstream 11.14.0 catch-up: table layer (ee13e2a
 - [x] 3993edbf3: secondary keeps its view while a newly switched-to MANIFEST does not list a column family's files yet
 - [x] 9bfe67777: `Logging/JsonWriter` escaping, non-finite numbers as null
 - [ ] 6bc72c508 not applicable (no compaction resume); `temperature_updated_from_file_system` never set (no `UpdateManifestForFilesState`); no mock DB clock for ownership times
+
+## Upstream v11.14.0 catch-up (2026-12-02) — compaction, blob, options
+
+See docs/validation.md "Upstream 11.14.0 catch-up: compaction, blob and options (ee13e2a64..v11.14.0)".
+
+- [x] #15517 merge-before-filter compaction (`CompactionFilterMergeOrder`, `CompactionFilter.MergeOrder`, remote handshake via `CompactionService.SupportsMergeBeforeFilter`)
+- [x] #15552 SetOptions skips requests that change no option value (also fixes double options losing changes below 1e-6)
+- [x] #15482 a blob direct write file whose seal failed is kept and fails every later flush of its generation; #15483 already correct (space limit counted at the flush commit), documented on `EnableBlobDirectWrite`
+- [x] #15538 `CompactRangeOptions.SkipMissingBlobFiles` (MissingBlobRepairIterator), VersionBuilder oldest-blob fix, history GC keeps timestamps of blob-referencing outputs
+- [x] #15562 out-of-range statuses in a remote compaction result are rejected
+- [ ] READ Env thread pool (#15576): no READ pool; `CompactionThreadPriority` keeps `User` = 3 (upstream `Env::Priority` now has `READ` = 3, `USER` = 4)
+- [ ] Multi-scan parallel prefetched-block decompression on a bounded executor (#15409, experimental)
+- [ ] Experimental live tuning (#15563) and the trace analyzer library API (#15561, #15564; no managed trace analyzer)
+- [ ] `SkipMissingBlobFiles` in a db_stress-like soak (upstream added a db_stress flag)

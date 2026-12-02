@@ -222,6 +222,35 @@ public sealed class MergeHelper : IDisposable
     /// <summary>The DB's snapshot checker (WritePrepared / WriteUnprepared), or null.</summary>
     internal SnapshotChecker? SnapshotChecker { get; set; }
 
+    /// <summary>
+    /// merge_order_ (#15517): with <see cref="CompactionFilterMergeOrder.MergeBeforeFilter"/> <see cref="MergeUntil"/>
+    /// does not filter operands; the compaction iterator filters the results instead (see <see cref="Outcome"/>).
+    /// </summary>
+    internal CompactionFilterMergeOrder MergeOrder { get; init; }
+
+    /// <summary>MergeHelper::Outcome: what the last <see cref="MergeUntil"/> produced.</summary>
+    internal enum MergeOutcome : byte
+    {
+        /// <summary>The operands as they were (nothing merged, or partial merge declined).</summary>
+        Uncombined,
+        /// <summary>A full merge result (Put / entity).</summary>
+        Full,
+        /// <summary>One partial merge result.</summary>
+        Partial,
+    }
+
+    /// <summary>outcome(): the result kind of the last <see cref="MergeUntil"/>.</summary>
+    internal MergeOutcome Outcome { get; private set; }
+
+    /// <summary>
+    /// aggregate_eligible(): no operand merged into the last result is visible to a snapshot, so the result may be
+    /// offered to a merge-before-filter compaction filter.
+    /// </summary>
+    internal bool AggregateEligible { get; private set; }
+
+    /// <summary>OperandEligible: an operand not visible to any snapshot may be offered to the filter.</summary>
+    internal bool OperandEligible(ulong sequence) => sequence > _latestSnapshot;
+
     /// <summary>Resolves blob base values in <see cref="MergeUntil"/> (the compaction's BlobFetcher); null = NotSupported.</summary>
     internal Blob.CompactionBlobProcessor? BlobProcessor { get; set; }
 
@@ -493,6 +522,8 @@ public sealed class MergeHelper : IDisposable
         _keys.Clear();
         _operands.Clear();
         HasCompactionFilterSkipUntil = false;
+        Outcome = MergeOutcome.Uncombined;
+        AggregateEligible = true;
         bool firstKey = true;
 
         _origKey.SetInternalKey(iter.Key);
@@ -590,6 +621,7 @@ public sealed class MergeHelper : IDisposable
                     return MergeUntilResult.MergeInProgress;
                 }
                 StoreSingleResult(rt);
+                Outcome = MergeOutcome.Full;
                 // move iter to the next entry
                 iter.Next();
                 return MergeUntilResult.Ok;
@@ -597,7 +629,7 @@ public sealed class MergeHelper : IDisposable
 
             // hit a merge: apply the compaction filter, check range tombstones, queue the operand.
             ReadOnlySpan<byte> value = iter.Value;
-            CompactionFilterDecision filter = ikey.Sequence <= _latestSnapshot
+            CompactionFilterDecision filter = MergeOrder == CompactionFilterMergeOrder.MergeBeforeFilter || ikey.Sequence <= _latestSnapshot
                 ? CompactionFilterDecision.Keep
                 : FilterMerge(origUserKey, value);
             // FIXME (upstream): should also check for kRemove here
@@ -607,6 +639,7 @@ public sealed class MergeHelper : IDisposable
             }
             if (filter is CompactionFilterDecision.Keep or CompactionFilterDecision.ChangeValue)
             {
+                AggregateEligible &= OperandEligible(ikey.Sequence);
                 _keys.PushOlder(ikeyBytes);
                 _operands.PushOlder(filter == CompactionFilterDecision.Keep ? value : _filterValue.WrittenSpan);
             }
@@ -635,6 +668,7 @@ public sealed class MergeHelper : IDisposable
                 return MergeUntilResult.MergeInProgress;
             }
             StoreSingleResult(rt);
+            Outcome = MergeOutcome.Full;
             return MergeUntilResult.Ok;
         }
 
@@ -648,6 +682,7 @@ public sealed class MergeHelper : IDisposable
                 _origKey.SetInternalKey(_keys.GetNewestFirst(0));
                 _keys.Reset(_origKey.Key);
                 _operands.Reset(_mergeResult.WrittenSpan);
+                Outcome = MergeOutcome.Partial;
             }
         }
         return MergeUntilResult.MergeInProgress;

@@ -6,6 +6,7 @@ using RocksDb.Managed.Db.Blob;
 using RocksDb.Managed.Db.Wide;
 using RocksDb.Managed.Env;
 using RocksDb.Managed.Table;
+using RocksDb.Managed.Tests.Db;
 using RocksDb.Managed.Util;
 using static RocksDb.Managed.Tests.Db.DbTestUtil;
 
@@ -503,6 +504,181 @@ public sealed class BlobDirectWriteTests
             RocksDbException e = Assert.ThrowsExactly<RocksDbException>(db.VerifyFileChecksums);
             Assert.AreEqual(StatusCode.Corruption, e.Code);
             StringAssert.Contains(e.Message, "file checksum mismatch");
+        }
+    }
+
+    /// <summary>Vetoes the automatic recovery (DisableAutoRecoveryListener in db_blob_direct_write_test.cc).</summary>
+    private sealed class DisableAutoRecoveryListener : EventListener
+    {
+        public override void OnErrorRecoveryBegin(ErrorRecoveryBeginEventArgs e) => e.AutoRecovery = false;
+    }
+
+    private static DbOptions FaultDb(FaultInjectionFileSystem fs)
+    {
+        DbOptions o = DirectWriteDb(fs);
+        o.Listeners.Add(new DisableAutoRecoveryListener());
+        return o;
+    }
+
+    /// <summary>The next sync of a blob file (the footer sync of its seal) fails with NoSpace.</summary>
+    private static void FailNextBlobSync(FaultInjectionFileSystem fs) => FailNextBlobOp(fs, FaultOps.Sync);
+
+    private static void FailNextBlobOp(FaultInjectionFileSystem fs, FaultOps op) => fs.FailMatching(".blob", op, 1, InjectedFaultKind.NoSpace);
+
+    /// <summary>
+    /// Port of FailedBlobSealLeavesMemtableFlushable (upstream #15482): a flush whose blob file seal fails leaves the
+    /// picked memtable flushable (rocksdb.mem-table-flush-pending stays 1), also with atomic flush.
+    /// </summary>
+    [TestMethod]
+    public void FailedBlobSealLeavesMemtableFlushable()
+    {
+        foreach (bool atomicFlush in new[] { false, true })
+        {
+            var fs = new FaultInjectionFileSystem(NewFs());
+            DbOptions o = FaultDb(fs);
+            o.AtomicFlush = atomicFlush;
+            using RocksDatabase db = RocksDatabase.Open(DbPath, o, DirectWriteCf());
+            db.Put(B("key"), B(new string('v', 1024)));
+            FailNextBlobSync(fs);
+            RocksDbException e = Assert.ThrowsExactly<RocksDbException>(() => db.Flush(), "atomic=" + atomicFlush);
+            Assert.AreEqual(StatusCode.IOError, e.Code);
+            fs.ClearFailMatching();
+            Assert.AreEqual(1UL, IntProperty(db, DbProperties.MemTableFlushPending), "atomic=" + atomicFlush);
+        }
+    }
+
+    /// <summary>
+    /// Port of FailedBlobFooterSyncFailsRetriedFlush (upstream #15482): the blob file whose seal failed cannot be sealed
+    /// again, so the retried flush (Resume) fails with the stored failure instead of installing a table file that
+    /// references a blob file missing from the MANIFEST. The value stays readable and the file is kept.
+    /// </summary>
+    [TestMethod]
+    public void FailedBlobFooterSyncFailsRetriedFlush()
+    {
+        var fs = new FaultInjectionFileSystem(NewFs());
+        string value = new('v', 1024);
+        using (RocksDatabase db = RocksDatabase.Open(DbPath, FaultDb(fs), DirectWriteCf()))
+        {
+            db.Put(B("key"), B(value));
+            FailNextBlobSync(fs);
+            RocksDbException first = Assert.ThrowsExactly<RocksDbException>(() => db.Flush());
+            Assert.AreEqual(StatusCode.IOError, first.Code);
+            fs.ClearFailMatching();
+            RocksDbException retry = Assert.ThrowsExactly<RocksDbException>(() => db.Resume());
+            Assert.AreEqual(StatusCode.IOError, retry.Code);
+            Assert.AreEqual(StatusSubCode.NoSpace, retry.SubCode);
+            Assert.AreEqual("0", db.GetProperty(DbProperties.NumFilesAtLevel(0)));
+            RocksDbException again = Assert.ThrowsExactly<RocksDbException>(() => db.Resume());
+            Assert.AreEqual(StatusSubCode.NoSpace, again.SubCode);
+            Assert.AreEqual("0", db.GetProperty(DbProperties.NumFilesAtLevel(0)));
+            Assert.AreEqual(value, GetString(db, "key"));
+            Assert.AreEqual(1, BlobFiles(fs).Count);
+        }
+    }
+
+    /// <summary>
+    /// Port of CloseAfterFailedBlobSeal (upstream #15482): the seal of the blob file holding "key1" fails, either in the
+    /// write that does not fit in it (rollover) or in the flush; the DB closes cleanly without retrying or leaking
+    /// handles. When the footer append itself failed, the file stays footer-less and the reopened DB reads the value
+    /// from the WAL and that file. (A footer that was written but not synced makes the file look sealed; like a crash
+    /// between a seal and its MANIFEST registration, see docs/validation.md "Blob direct write and a crash between
+    /// sealing and registration", the next open deletes it as obsolete, upstream included.)
+    /// </summary>
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public void CloseAfterFailedBlobSeal(bool sealOnWrite, bool failFooterAppend)
+    {
+        {
+            var fs = new FaultInjectionFileSystem(NewFs());
+            ColumnFamilyOptions cf = DirectWriteCf();
+            cf.BlobFileSize = 2048;
+            string value = new('v', 1024);
+            using (RocksDatabase db = RocksDatabase.Open(DbPath, FaultDb(fs), cf))
+            {
+                db.Put(B("key1"), B(value));
+                FailNextBlobOp(fs, failFooterAppend ? FaultOps.Append : FaultOps.Sync);
+                RocksDbException e = Assert.ThrowsExactly<RocksDbException>(
+                    () => { if (sealOnWrite) db.Put(B("key2"), B(value)); else db.Flush(); });
+                Assert.AreEqual(StatusCode.IOError, e.Code);
+                fs.ClearFailMatching();
+                Assert.AreEqual(value, GetString(db, "key1"));
+                if (sealOnWrite)
+                {
+                    // The partition opened a new file: later writes succeed while the failed file waits for the flush.
+                    db.Put(B("key3"), B(value));
+                    Assert.AreEqual(value, GetString(db, "key3"));
+                }
+            }
+            Assert.AreEqual(0, fs.OpenFiles);
+            if (!failFooterAppend) return;
+            using (RocksDatabase db = RocksDatabase.Open(DbPath, DirectWriteDb(fs), cf))
+            {
+                Assert.AreEqual(value, GetString(db, "key1"));
+                Assert.IsNull(S(db.Get(B("key2"))));
+                db.Flush();
+                Assert.AreEqual(value, GetString(db, "key1"));
+            }
+        }
+    }
+
+    /// <summary>Signals the end of an error recovery.</summary>
+    private sealed class RecoveryEndListener : EventListener
+    {
+        public readonly ManualResetEventSlim Ended = new(false);
+        public BackgroundErrorRecoveryInfo? Info;
+
+        public override void OnErrorRecoveryEnd(BackgroundErrorRecoveryInfo info)
+        {
+            Info = info;
+            Ended.Set();
+        }
+    }
+
+    /// <summary>
+    /// Port of SpaceLimitWhileSealingKeepsBlobFile / SpaceLimitWhileWriteSealsBlobFile (upstream #15483): with an
+    /// SstFileManager space limit, a direct-write blob file sealed by a rollover and one sealed by the flush are kept and
+    /// registered; the flush commits and then stops writes with SpaceLimit (its post-commit SstFileManager check, the
+    /// managed port counts direct-write blob files when the flush registers them), reads keep working, and the
+    /// SstFileManager recovery resumes the DB once the limit is raised. The values survive a reopen.
+    /// </summary>
+    [TestMethod]
+    public void SpaceLimitKeepsSealedBlobFiles()
+    {
+        MemoryFileSystem fs = NewFs();
+        using var sfm = new SstFileManager(fs, 0, 0.25, 64UL << 20) { ErrorRecoveryPollInterval = TimeSpan.FromMilliseconds(20) };
+        var listener = new RecoveryEndListener();
+        DbOptions o = DirectWriteDb(fs);
+        o.SstFileManager = sfm;
+        o.Listeners.Add(listener);
+        ColumnFamilyOptions cf = DirectWriteCf();
+        cf.BlobFileSize = 2048;
+        string value = new('v', 1024);
+        using (RocksDatabase db = RocksDatabase.Open(DbPath, o, cf))
+        {
+            sfm.SetMaxAllowedSpaceUsage(1000);
+            db.Put(B("key1"), B(value));
+            db.Put(B("key2"), B(value)); // rolls over (seals) the file holding key1
+            RocksDbException ex = Assert.ThrowsExactly<RocksDbException>(() => db.Flush());
+            Assert.AreEqual(StatusSubCode.SpaceLimit, ex.SubCode, ex.Message);
+            Assert.AreEqual("1", db.GetProperty(DbProperties.NumFilesAtLevel(0)));
+            Assert.AreEqual(2, BlobFiles(fs).Count);
+            ex = Assert.ThrowsExactly<RocksDbException>(() => db.Put(B("x"), B("y")));
+            Assert.AreEqual(StatusSubCode.SpaceLimit, ex.SubCode);
+            Assert.AreEqual(value, GetString(db, "key1"));
+            Assert.AreEqual(value, GetString(db, "key2"));
+            sfm.SetMaxAllowedSpaceUsage(0);
+            Assert.IsTrue(listener.Ended.Wait(TimeSpan.FromSeconds(20)), "recovery did not end");
+            Assert.IsNull(listener.Info!.NewBackgroundError);
+            db.Put(B("x"), B("y"));
+        }
+        using (RocksDatabase db = RocksDatabase.Open(DbPath, DirectWriteDb(fs), cf))
+        {
+            Assert.AreEqual(value, GetString(db, "key1"));
+            Assert.AreEqual(value, GetString(db, "key2"));
+            Assert.AreEqual("y", GetString(db, "x"));
         }
     }
 }
