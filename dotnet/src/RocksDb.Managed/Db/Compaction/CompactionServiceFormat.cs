@@ -413,11 +413,24 @@ internal static class CompactionServiceFormat
         var r = new CompactionServiceResult();
         if (m.TryGetValue("status", out string? st))
         {
+            // StatusSerializationAdapter: a missing field keeps its Status::OK() value; a value outside its enum (a
+            // damaged result or a newer writer) fails the parse, which the primary handles like any other parse error
+            // (#15562: the Status constructor and ToString() assume in-range values).
             Dictionary<string, string> sm = ToMap(st);
-            r.StatusCode = (StatusCode)ParseU8("code", StripOuterBraces(sm.GetValueOrDefault("code", "0")));
-            r.StatusSubCode = (StatusSubCode)ParseU8("subcode", StripOuterBraces(sm.GetValueOrDefault("subcode", "0")));
-            r.StatusSeverity = ParseU8("severity", StripOuterBraces(sm.GetValueOrDefault("severity", "0")));
-            r.StatusMessage = GetStr(sm, "message");
+            byte code = ParseU8("code", StripOuterBraces(sm.GetValueOrDefault("code", "0")));
+            byte subcode = ParseU8("subcode", StripOuterBraces(sm.GetValueOrDefault("subcode", "0")));
+            byte severity = ParseU8("severity", StripOuterBraces(sm.GetValueOrDefault("severity", "0")));
+            string message = GetStr(sm, "message");
+            if (code > (byte)StatusCode.ColumnFamilyDropped || subcode > (byte)StatusSubCode.CompactionAborted
+                || severity > (byte)ErrorSeverity.UnrecoverableError)
+            {
+                ThrowHelper.InvalidArgument("CompactionServiceResult has an out-of-range status: code=" + code.ToString(CultureInfo.InvariantCulture)
+                    + ", subcode=" + subcode.ToString(CultureInfo.InvariantCulture) + ", severity=" + severity.ToString(CultureInfo.InvariantCulture));
+            }
+            r.StatusCode = (StatusCode)code;
+            r.StatusSubCode = (StatusSubCode)subcode;
+            r.StatusSeverity = severity;
+            r.StatusMessage = message;
         }
         r.OutputFiles = GetVector(m, "output_files", ParseOutputFile);
         r.BlobFileAdditions = GetVector(m, "blob_file_additions", static s => DecodeHex("blob_file_additions", s));

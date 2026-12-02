@@ -109,6 +109,96 @@ public sealed class RemoteCompactionTests
         Assert.AreEqual("paused", fr.StatusMessage);
     }
 
+    /// <summary>
+    /// ReplaceResultEntry of compaction_job_test.cc: replaces the first scalar "name=value;" entry after
+    /// <paramref name="scope"/> of a serialized result (removes it when <paramref name="replacement"/> is empty).
+    /// </summary>
+    private static string ReplaceResultEntry(string serialized, string scope, string name, string replacement)
+    {
+        int scopePos = serialized.IndexOf(scope, StringComparison.Ordinal);
+        Assert.IsTrue(scopePos >= 0, scope);
+        // Match the whole name, so that "code" does not match "subcode".
+        int pos = int.MaxValue;
+        foreach (char delimiter in "{;")
+        {
+            int p = serialized.IndexOf(delimiter + name + "=", scopePos, StringComparison.Ordinal);
+            if (p >= 0) pos = Math.Min(pos, p);
+        }
+        Assert.AreNotEqual(int.MaxValue, pos, name);
+        int end = serialized.IndexOf(';', pos + 1);
+        return serialized[..(pos + 1)] + replacement + serialized[(end + 1)..];
+    }
+
+    private static byte[] ToBytes(string serializedWithoutVersion) => WithVersion(serializedWithoutVersion);
+
+    /// <summary>
+    /// Port of CompactionJobTest.ResultSerializationMissingOrInvalidFields (#15562): a missing status field takes its
+    /// Status::OK() value, a missing output-file flag reads as false, and an out-of-range status value or a malformed
+    /// field fails the parse with InvalidArgument (the primary then declines the result).
+    /// </summary>
+    [TestMethod]
+    public void ResultSerializationMissingOrInvalidFields()
+    {
+        var result = new CompactionServiceResult
+        {
+            StatusCode = StatusCode.IOError,
+            StatusSubCode = StatusSubCode.NoSpace,
+            StatusSeverity = (byte)ErrorSeverity.HardError,
+            StatusMessage = "disk full",
+            OutputFiles = { new CompactionServiceOutputFile { FileName = "000123.sst", MarkedForCompaction = true, IsProximalLevelOutput = true } },
+        };
+        byte[] bytes = CompactionServiceFormat.Write(result);
+        string serialized = System.Text.Encoding.UTF8.GetString(bytes.AsSpan(4));
+        CompactionServiceResult parsed = CompactionServiceFormat.ReadResult(bytes);
+        Assert.AreEqual(StatusCode.IOError, parsed.StatusCode);
+        Assert.AreEqual(StatusSubCode.NoSpace, parsed.StatusSubCode);
+        Assert.AreEqual((byte)ErrorSeverity.HardError, parsed.StatusSeverity);
+        Assert.AreEqual("disk full", parsed.StatusMessage);
+        Assert.IsTrue(parsed.OutputFiles[0].MarkedForCompaction);
+        Assert.IsTrue(parsed.OutputFiles[0].IsProximalLevelOutput);
+
+        // A missing status field takes its value in Status::OK(), and the other fields keep their written values.
+        (string Field, StatusCode Code, StatusSubCode SubCode, ErrorSeverity Severity, string Message)[] missing =
+        [
+            ("code", StatusCode.Ok, StatusSubCode.NoSpace, ErrorSeverity.HardError, "disk full"),
+            ("subcode", StatusCode.IOError, StatusSubCode.None, ErrorSeverity.HardError, "disk full"),
+            ("severity", StatusCode.IOError, StatusSubCode.NoSpace, ErrorSeverity.NoError, "disk full"),
+            ("message", StatusCode.IOError, StatusSubCode.NoSpace, ErrorSeverity.HardError, ""),
+        ];
+        foreach ((string field, StatusCode code, StatusSubCode subCode, ErrorSeverity severity, string message) in missing)
+        {
+            CompactionServiceResult r = CompactionServiceFormat.ReadResult(ToBytes(ReplaceResultEntry(serialized, "status={", field, "")));
+            Assert.AreEqual(code, r.StatusCode, field);
+            Assert.AreEqual(subCode, r.StatusSubCode, field);
+            Assert.AreEqual((byte)severity, r.StatusSeverity, field);
+            Assert.AreEqual(message, r.StatusMessage, field);
+        }
+
+        // A malformed or out-of-range status field fails the parse.
+        (string Field, string Entry)[] invalid =
+        [
+            ("message", "message=Z;"),
+            ("code", "code=16;"),       // Status::kMaxCode
+            ("subcode", "subcode=20;"), // Status::kMaxSubCode
+            ("severity", "severity=5;"), // Status::kMaxSeverity
+        ];
+        foreach ((string field, string entry) in invalid)
+        {
+            byte[] damaged = ToBytes(ReplaceResultEntry(serialized, "status={", field, entry));
+            Assert.AreEqual(StatusCode.InvalidArgument,
+                Assert.ThrowsExactly<RocksDbException>(() => CompactionServiceFormat.ReadResult(damaged)).Code, entry);
+        }
+
+        // A missing output-file flag reads as false.
+        foreach (string flag in new[] { "marked_for_compaction", "is_proximal_level_output" })
+        {
+            CompactionServiceResult r = CompactionServiceFormat.ReadResult(ToBytes(ReplaceResultEntry(serialized, "output_files={", flag, "")));
+            Assert.AreEqual(1, r.OutputFiles.Count, flag);
+            Assert.AreEqual(flag != "marked_for_compaction", r.OutputFiles[0].MarkedForCompaction, flag);
+            Assert.AreEqual(flag != "is_proximal_level_output", r.OutputFiles[0].IsProximalLevelOutput, flag);
+        }
+    }
+
     [TestMethod]
     public void RejectsBadInput()
     {
