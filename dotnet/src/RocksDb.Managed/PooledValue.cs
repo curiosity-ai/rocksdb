@@ -87,8 +87,28 @@ public sealed record LiveFileMetadata(string Name, string Directory, ulong FileN
     public Temperature Temperature { get; init; }
     /// <summary>Oldest ancestor time (oldest_ancester_time), unix seconds; 0 = unknown.</summary>
     public ulong OldestAncestorTime { get; init; }
-    /// <summary>File creation time, unix seconds; 0 = unknown.</summary>
+    /// <summary>
+    /// When the file's contents were built, unix seconds (SstFileMetaData::file_creation_time); 0 = unknown. For an
+    /// ingested or imported file, when it was built by SstFileWriter or by the DB it came from. Preserved when the file
+    /// is moved between levels or copied to another temperature.
+    /// </summary>
     public ulong FileCreationTime { get; init; }
+    /// <summary>
+    /// When this DB began holding this physical file (this file number), unix seconds
+    /// (SstFileMetaData::db_ownership_start_time): when the DB started writing it (flush or compaction output), when
+    /// ingestion or an import linked or copied it into the DB, or when it was copied to a new file with a different
+    /// temperature. Preserved when the file is moved between levels; a DB opened from a checkpoint or backup keeps the
+    /// values of the DB it was copied from. 0 if unknown, e.g. for a file recorded by an older RocksDB version or found
+    /// by a repair. Recorded in the MANIFEST only (RocksDB 11.14+; older versions ignore and drop it).
+    /// </summary>
+    public ulong DbOwnershipStartTime { get; init; }
+    /// <summary>
+    /// How this DB got the file's contents and what has happened to the file since (SstFileMetaData::data_file_provenance,
+    /// decoded); <see cref="DataFileOrigin.Unknown"/> with no flags if not recorded. Recorded in the MANIFEST only.
+    /// Ignored by <see cref="RocksDatabase.CreateColumnFamilyWithImport(string, ColumnFamilyOptions, ImportColumnFamilyOptions, ExportImportFilesMetadata)"/>,
+    /// which records its own (as it does for <see cref="DbOwnershipStartTime"/>).
+    /// </summary>
+    public DataFileProvenance DataFileProvenance { get; init; }
     /// <summary>Whole-file checksum recorded in the MANIFEST (SstFileMetaData::file_checksum); empty when unknown.</summary>
     public byte[] FileChecksum { get; init; } = [];
     /// <summary>Its function name (file_checksum_func_name), "Unknown" when none was recorded.</summary>
@@ -167,8 +187,12 @@ public readonly ref struct LiveFileInfo
     public Temperature Temperature => _file.Temperature;
     /// <summary>Oldest ancestor time, unix seconds; 0 = unknown.</summary>
     public ulong OldestAncestorTime => _file.OldestAncestorTime;
-    /// <summary>File creation time, unix seconds; 0 = unknown.</summary>
+    /// <summary>When the file's contents were built, unix seconds; 0 = unknown (see <see cref="LiveFileMetadata.FileCreationTime"/>).</summary>
     public ulong FileCreationTime => _file.FileCreationTime;
+    /// <summary>When this DB began holding the file, unix seconds; 0 = unknown (see <see cref="LiveFileMetadata.DbOwnershipStartTime"/>).</summary>
+    public ulong DbOwnershipStartTime => _file.DbOwnershipStartTime;
+    /// <summary>How this DB got the file and what happened to it since (see <see cref="LiveFileMetadata.DataFileProvenance"/>).</summary>
+    public DataFileProvenance DataFileProvenance => DataFileProvenance.Decode(_file.DataFileProvenance);
     /// <summary>Whole-file checksum recorded in the MANIFEST; empty when unknown.</summary>
     public ReadOnlySpan<byte> FileChecksum => _file.FileChecksum;
     /// <summary>Its function name, "Unknown" when none was recorded (an existing string).</summary>
@@ -197,6 +221,8 @@ public readonly ref struct LiveFileInfo
         FileChecksumFuncName = _file.FileChecksumFuncName,
         OldestAncestorTime = _file.OldestAncestorTime,
         FileCreationTime = _file.FileCreationTime,
+        DbOwnershipStartTime = _file.DbOwnershipStartTime,
+        DataFileProvenance = DataFileProvenance.Decode(_file.DataFileProvenance),
         NumReadsSampled = _file.NumReadsSampled,
         SmallestInternalKey = _file.Smallest,
         LargestInternalKey = _file.Largest,

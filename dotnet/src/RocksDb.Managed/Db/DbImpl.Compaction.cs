@@ -962,7 +962,7 @@ internal sealed partial class DbImpl
                     foreach (FileMetaData f in c.Inputs(l).Files)
                     {
                         edit.DeleteFile(c.Level(l), f.FileNumber);
-                        edit.AddFile(c.OutputLevel, f.Clone());
+                        edit.AddExistingFile(c.OutputLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
                     }
                 }
                 Interlocked.Increment(ref _statTrivialMoves);
@@ -1281,7 +1281,8 @@ internal sealed partial class DbImpl
     /// Port of DBImpl::CopyTrivialCompactionFiles (db_impl_compaction_flush.cc): copies each input file byte for byte
     /// (trivial_copy_buffer_size reads, IO_LOW, synced) to a new file number with the compaction's output temperature,
     /// and replaces the input by the copy at the same level in <paramref name="edit"/>. The copy keeps the input's
-    /// metadata (boundaries, seqnos, unique id, oldest ancestor time, ...) with a new creation time, the compaction's
+    /// metadata (boundaries, seqnos, unique id, oldest ancestor time, file creation time, ...) with a new DB ownership
+    /// start time and the "temperature copied" provenance flag, the compaction's
     /// epoch number and its own file checksum. <paramref name="created"/> receives the new file numbers (pending
     /// outputs). Each copy is reported like a compaction output (NotifyTableFileCreationStarted, then
     /// LogAndNotifyTableFileCreationFinished with the input's table properties, or with the failure).
@@ -1325,7 +1326,10 @@ internal sealed partial class DbImpl
                 copy.PathId = c.OutputPathId;
                 copy.MarkedForCompaction = false;
                 copy.Temperature = temperature;
-                copy.FileCreationTime = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                // CopyTrivialCompactionFiles: the copy is a new file for this DB to hold, but has the same contents (and
+                // file_creation_time) as the input.
+                copy.DbOwnershipStartTime = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                copy.DataFileProvenance = input.DataFileProvenance | DataFileProvenance.TemperatureChangedByCopyFlag;
                 copy.EpochNumber = c.MinInputFileEpochNumber();
                 copy.FileChecksum = checksum;
                 copy.FileChecksumFuncName = checksumFunc;
@@ -2009,7 +2013,7 @@ internal sealed partial class DbImpl
             // The files must not be in a compaction (upstream guarantees it with PauseBackgroundWork).
             if (f.BeingCompacted) ThrowHelper.NotSupported("Files of the refit level are being compacted.");
             edit.DeleteFile(level, f.FileNumber);
-            edit.AddFile(toLevel, f.Clone());
+            edit.AddExistingFile(toLevel, f, DataFileProvenance.MovedBetweenLevelsFlag);
         }
         ColumnFamilyOptions o = cfd.Options;
         var c = new Compaction(vs, o, [input], toLevel, CompactionPicker.MaxFileSizeForLevel(o, toLevel, vs.BaseLevel), long.MaxValue, 0,

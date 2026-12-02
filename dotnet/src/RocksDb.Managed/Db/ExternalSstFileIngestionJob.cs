@@ -45,9 +45,103 @@ internal sealed class IngestedFileInfo
     public Temperature Temperature;
     /// <summary>generated_for_ingestion: the range tombstone file of an atomic replace (no external file to unlink).</summary>
     public bool GeneratedForIngestion;
+    /// <summary>
+    /// When the file was linked, copied or written into the DB directory, i.e. when this DB began holding it
+    /// (FileMetaData::db_ownership_start_time); 0 = unknown.
+    /// </summary>
+    public ulong DbOwnershipStartTime;
 
     public ReadOnlySpan<byte> SmallestUserKey => DbFormat.ExtractUserKey(SmallestInternalKey);
     public ReadOnlySpan<byte> LargestUserKey => DbFormat.ExtractUserKey(LargestInternalKey);
+}
+
+/// <summary>
+/// ResolveExternalFileTimes / CheckExternalFileNotTooOld (db/external_sst_file_ingestion_job.{h,cc}), shared by
+/// ingestion and import.
+/// </summary>
+internal static class ExternalFileTimes
+{
+    /// <summary>The current unix time in seconds (SystemClock::GetCurrentTime).</summary>
+    public static ulong Now() => (ulong)Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+    private static ulong ResolveExternalFileTime(string filePath, string timeName, ulong carriedTime, ulong now, DbImpl? db)
+    {
+        if (carriedTime == 0) return now;
+        if (now != 0 && carriedTime > now)
+        {
+            db?.LogWarn("External file " + filePath + " has " + timeName + " " + carriedTime.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + " later than current time " + now.ToString(System.Globalization.CultureInfo.InvariantCulture) + "; using current time");
+            return now;
+        }
+        return carriedTime;
+    }
+
+    /// <summary>
+    /// ResolveExternalFileTimes: the file_creation_time and oldest_ancestor_time to record in the MANIFEST for an
+    /// ingested or imported file, from the times carried by the file or its import metadata (0 = unknown) and the current
+    /// time <paramref name="now"/> (0 = unknown). A known carried time is kept unless it is later than now, which suggests
+    /// an unreliable clock: it is logged as a warning and replaced by now. An unknown file_creation_time becomes now, and
+    /// an unknown oldest ancestor time becomes the resolved file_creation_time, an upper bound on when the data was
+    /// written.
+    /// </summary>
+    public static void Resolve(string filePath, ulong carriedFileCreationTime, ulong carriedOldestAncestorTime, ulong now, DbImpl? db,
+        out ulong fileCreationTime, out ulong oldestAncestorTime)
+    {
+        fileCreationTime = ResolveExternalFileTime(filePath, "file_creation_time", carriedFileCreationTime, now, db);
+        oldestAncestorTime = carriedOldestAncestorTime == FileMetaData.UnknownOldestAncestorTime
+            ? fileCreationTime
+            : ResolveExternalFileTime(filePath, "oldest ancestor time", carriedOldestAncestorTime, now, db);
+    }
+
+    /// <summary>
+    /// CheckExternalFileNotTooOld: implements reject_too_old_file (IngestExternalFileOptions and
+    /// ImportColumnFamilyOptions) for one file. Throws InvalidArgument (and logs a warning) if, as of
+    /// <paramref name="now"/>, for leveled or universal compaction the file's contents (per
+    /// <paramref name="fileCreationTime"/>) are older than periodic_compaction_seconds, or for FIFO compaction its newest
+    /// data, estimated as FIFO TTL compaction does (the newest key time property, else the oldest ancestor time property,
+    /// else <paramref name="fileCreationTime"/>), is older than ttl. <paramref name="options"/> must be the sanitized
+    /// column family options (the effective limits).
+    /// </summary>
+    public static void CheckNotTooOld(string filePath, ulong fileCreationTime, TableProperties props, ulong now, ColumnFamilyOptions options, DbImpl? db)
+    {
+        string limitName;
+        ulong maxAge;
+        string judgedTimeName = "file_creation_time";
+        ulong judgedTime = fileCreationTime;
+        switch (options.CompactionStyle)
+        {
+            case CompactionStyle.Level:
+            case CompactionStyle.Universal:
+                limitName = "periodic_compaction_seconds";
+                maxAge = options.PeriodicCompactionSeconds;
+                break;
+            case CompactionStyle.Fifo:
+                limitName = "ttl";
+                maxAge = options.Ttl;
+                // Estimate when the newest data was written, as FIFO TTL compaction does (PickTTLCompaction), so that a
+                // file it would treat as expired is rejected.
+                if (props.NewestKeyTime != 0)
+                {
+                    judgedTimeName = "newest_key_time";
+                    judgedTime = props.NewestKeyTime;
+                }
+                else if (props.CreationTime != FileMetaData.UnknownOldestAncestorTime)
+                {
+                    judgedTimeName = "oldest_ancestor_time";
+                    judgedTime = props.CreationTime;
+                }
+                break;
+            default:
+                return;
+        }
+        if (judgedTime == 0 || judgedTime >= now) return;
+        ulong age = now - judgedTime;
+        if (maxAge == 0 || age <= maxAge) return;
+        string msg = "External file " + filePath + " is too old: " + judgedTimeName + " is " + age.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + " seconds ago, exceeding " + limitName + "=" + maxAge.ToString(System.Globalization.CultureInfo.InvariantCulture) + " (reject_too_old_file)";
+        db?.LogWarn(msg);
+        ThrowHelper.InvalidArgument(msg);
+    }
 }
 
 /// <summary>
@@ -152,6 +246,11 @@ internal sealed class ExternalSstFileIngestionJob
             }
             // For temperature, first assume it matches provided hint.
             f.Info.Temperature = fileTemperature;
+            if (_options.RejectTooOldFile)
+            {
+                ExternalFileTimes.CheckNotTooOld(path, f.Info.Properties?.FileCreationTime ?? 0, f.Info.Properties ?? new TableProperties(),
+                    ExternalFileTimes.Now(), _cfd.Options, _db);
+            }
             _files.Add(f.Info);
         }
         if (_files.Count == 0) ThrowHelper.InvalidArgument("The list of files is empty");
@@ -238,6 +337,7 @@ internal sealed class ExternalSstFileIngestionJob
             }
             // Linking files is assumed not to cross temperatures: the hint stays.
             f.InternalFilePath = pathInsideDb;
+            f.DbOwnershipStartTime = ExternalFileTimes.Now();
         }
         if (CanUseAtomicReplaceRangeTombstone(atomicReplaceRange) && HasPartialOverlap(vstorage))
         {
@@ -342,6 +442,8 @@ internal sealed class ExternalSstFileIngestionJob
         tombstone.Temperature = _cfd.Options.DefaultWriteTemperature;
         tombstone.FileNumber = fileNumber;
         tombstone.InternalFilePath = filePath;
+        // Written by this job directly into the DB directory.
+        tombstone.DbOwnershipStartTime = ExternalFileTimes.Now();
         tombstone.Copied = true;
         tombstone.GeneratedForIngestion = true;
         _tombstone = tombstone;
@@ -981,7 +1083,7 @@ internal sealed class ExternalSstFileIngestionJob
         int? prevBatchUppermostLevel, VersionEdit edit)
     {
         int batchUppermostLevel = int.MaxValue;
-        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong now = ExternalFileTimes.Now();
         foreach (IngestedFileInfo f in batch)
         {
             ulong assignedSeqno = 0;
@@ -1014,6 +1116,9 @@ internal sealed class ExternalSstFileIngestionJob
                 largestSeqno = f.LargestSeqno;
                 MaxAssignedSeqno = Math.Max(MaxAssignedSeqno, f.LargestSeqno);
             }
+            // Keep the creation and oldest ancestor times carried by the file's table properties (capped at now).
+            ExternalFileTimes.Resolve(f.ExternalFilePath, f.Properties?.FileCreationTime ?? 0, f.Properties?.CreationTime ?? 0, now, _db,
+                out ulong fileCreationTime, out ulong oldestAncestorTime);
             var meta = new FileMetaData
             {
                 FileNumber = f.FileNumber,
@@ -1023,9 +1128,10 @@ internal sealed class ExternalSstFileIngestionJob
                 Largest = f.LargestInternalKey,
                 SmallestSeqno = smallestSeqno,
                 LargestSeqno = largestSeqno,
-                // We use the import time as the ancestor time. This is the time the data is written to the database.
-                OldestAncestorTime = now,
-                FileCreationTime = now,
+                OldestAncestorTime = oldestAncestorTime,
+                FileCreationTime = fileCreationTime,
+                DbOwnershipStartTime = f.DbOwnershipStartTime,
+                DataFileProvenance = DataFileProvenance.ForOrigin(DataFileOrigin.Ingestion),
                 // orders files ingested to L0
                 EpochNumber = _options.IngestBehind ? FileMetaData.ReservedEpochNumberForFileIngestedBehind : _db.NewEpochNumberForIngestion(_cfd),
                 TailSize = f.TailSize,

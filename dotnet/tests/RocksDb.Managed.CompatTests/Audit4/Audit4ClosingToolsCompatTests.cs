@@ -180,6 +180,36 @@ public sealed class Audit4ClosingToolsCompatTests
 
     // ---- ticker call sites ------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// rocksdb.flush.write.bytes includes the MANIFEST bytes of the flush. Since 11.14 (9d3733d9d) every new file record
+    /// carries db_ownership_start_time and data_file_provenance, which native libraries before 11.14 do not write: for
+    /// those, the managed count leaves out the bytes of the two fields in the flushes' MANIFEST records.
+    /// </summary>
+    private static void DiscountOwnershipFieldsForOlderNative(Dictionary<string, ulong> managed, string nativeDir, string managedDir)
+    {
+        string options = Directory.GetFiles(nativeDir, "OPTIONS-*").Max(StringComparer.Ordinal)!;
+        Match m = Regex.Match(File.ReadAllText(options), @"rocksdb_version=(\d+)\.(\d+)\.");
+        Assert.IsTrue(m.Success);
+        var native = new Version(int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture));
+        if (native >= new Version(11, 14)) return;
+        static ulong FieldBytes(ulong value) => value == 0 ? 0 : 2 + (ulong)Util.Coding.VarintLength(value);
+        ulong extra = 0;
+        string manifest = FileNames.GetCurrentManifestPath(RocksDb.Managed.Env.LocalFileSystem.Instance, managedDir, out _);
+        using (ManifestLogReader reader = ManifestLogReader.Open(RocksDb.Managed.Env.LocalFileSystem.Instance, manifest))
+        {
+            while (reader.TryReadRecord(out ReadOnlySpan<byte> record))
+            {
+                foreach (NewFileEntry nf in VersionEdit.DecodeFrom(record).NewFiles)
+                {
+                    if (DataFileProvenance.Decode(nf.Meta.DataFileProvenance).Origin != DataFileOrigin.Flush) continue;
+                    extra += FieldBytes(nf.Meta.DbOwnershipStartTime) + FieldBytes(nf.Meta.DataFileProvenance);
+                }
+            }
+        }
+        Assert.AreNotEqual(0UL, extra);
+        managed["rocksdb.flush.write.bytes"] -= extra;
+    }
+
     private static Dictionary<string, ulong> Tickers(string statistics)
     {
         var d = new Dictionary<string, ulong>(StringComparer.Ordinal);
@@ -353,6 +383,7 @@ public sealed class Audit4ClosingToolsCompatTests
         using var managedDir = new TempDir("a4-tick-m");
         Dictionary<string, ulong> nt = Tickers(NativeTickerWorkload(nativeDir.Path));
         Dictionary<string, ulong> mt = Tickers(ManagedTickerWorkload(managedDir.Path));
+        DiscountOwnershipFieldsForOlderNative(mt, nativeDir.Path, managedDir.Path);
         var diff = new StringBuilder();
         int compared = 0;
         foreach (KeyValuePair<string, ulong> kv in nt)
@@ -393,6 +424,7 @@ public sealed class Audit4ClosingToolsCompatTests
         using var managedDir = new TempDir("a4-tick0-m");
         Dictionary<string, ulong> nt = Tickers(NativeTickerWorkload(nativeDir.Path));
         Dictionary<string, ulong> mt = Tickers(ManagedTickerWorkload(managedDir.Path));
+        DiscountOwnershipFieldsForOlderNative(mt, nativeDir.Path, managedDir.Path);
         var diff = new StringBuilder();
         foreach (string name in s_implementedExact)
         {

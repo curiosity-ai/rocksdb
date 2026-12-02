@@ -98,7 +98,7 @@ internal sealed class Repairer
             FindFiles();
             foreach (string m in _manifests) ArchiveFile(_dbname + "/" + m);
             // Need to scan existing SST files first so the column families are created before we process WAL files.
-            ExtractMetaData();
+            ExtractMetaData(tablesBuiltFromWals: false);
             // ConvertLogToTable archives each WAL; here they are moved aside first and replayed one at a time from a copy.
             wals.AddRange(_logs);
             wals.Sort();
@@ -114,7 +114,7 @@ internal sealed class Repairer
                 // and write the MANIFEST again with every table ordered by sequence number.
                 FindFiles();
                 foreach (string m in _manifests) DeleteQuietly(_dbname + "/" + m);
-                ExtractMetaData();
+                ExtractMetaData(tablesBuiltFromWals: true);
                 WriteManifest();
             }
         }
@@ -168,15 +168,27 @@ internal sealed class Repairer
         return false;
     }
 
-    /// <summary>Repairer::ExtractMetaData.</summary>
-    private void ExtractMetaData()
+    /// <summary>
+    /// Repairer::ExtractMetaData. <paramref name="tablesBuiltFromWals"/>: whether the tables to scan are tables this
+    /// repair built from WAL files, rather than tables that existed before the repair.
+    /// </summary>
+    private void ExtractMetaData(bool tablesBuiltFromWals)
     {
         foreach ((ulong number, uint pathId) in _tableFds)
         {
             string fname = FileNames.TableFileName(_paths, number, pathId);
             try
             {
-                _tables.Add(ScanTable(fname, number, pathId));
+                TableInfo t = ScanTable(fname, number, pathId);
+                // The MANIFEST being rebuilt held the ownership start time and origin of tables that existed before the
+                // repair, so those are unknown.
+                t.Meta.DataFileProvenance = DataFileProvenance.RecordedByRepairFlag;
+                if (tablesBuiltFromWals)
+                {
+                    t.Meta.DataFileProvenance |= DataFileProvenance.ForOrigin(DataFileOrigin.Flush);
+                    t.Meta.DbOwnershipStartTime = t.Meta.FileCreationTime;
+                }
+                _tables.Add(t);
             }
             catch (Exception e) when (e is RocksDbException or IOException)
             {
@@ -240,6 +252,7 @@ internal sealed class Repairer
                 _cfNames.Add(t.ColumnFamilyId, cfName);
             }
             meta.OldestAncestorTime = props.CreationTime;
+            meta.FileCreationTime = props.FileCreationTime;
             meta.UserDefinedTimestampsPersisted = props.UserDefinedTimestampsPersisted != 0;
             meta.TailSize = FileMetaData.CalculateTailSize(fileSize, props);
             if (cfName != t.ColumnFamilyName) throw RocksDbException.Corruption(_dbname + ": inconsistent column family name");

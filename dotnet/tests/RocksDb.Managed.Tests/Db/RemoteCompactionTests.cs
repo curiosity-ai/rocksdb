@@ -226,7 +226,14 @@ public sealed class RemoteCompactionTests
             Assert.IsTrue(svc.Infos[0].IsManualCompaction);
             Assert.AreEqual(db.DbSessionId, svc.Infos[0].DbSessionId);
             Assert.AreEqual(CompactionServiceJobStatus.Success, svc.Installed[0].Item2);
-            foreach (LiveFileMetadata f in db.GetLiveFilesMetadata()) Assert.AreEqual(6, f.Level);
+            foreach (LiveFileMetadata f in db.GetLiveFilesMetadata())
+            {
+                Assert.AreEqual(6, f.Level);
+                // 11.14 (9d3733d9d): installed remote outputs are compaction outputs owned since the worker created them.
+                Assert.AreEqual(new DataFileProvenance { Origin = DataFileOrigin.Compaction }, f.DataFileProvenance);
+                Assert.AreNotEqual(0UL, f.FileCreationTime);
+                Assert.AreEqual(f.FileCreationTime, f.DbOwnershipStartTime);
+            }
             Assert.AreEqual("op0,op1,op2", GetString(db, "m"));
             Assert.IsNull(GetString(db, S(Key(2))!));
             Assert.AreEqual("after-snapshot", GetString(db, S(Key(10))!));

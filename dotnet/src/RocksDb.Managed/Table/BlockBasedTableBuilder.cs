@@ -60,6 +60,7 @@ public sealed partial class BlockBasedTableBuilder : TableBuilder
     private readonly PooledBufferWriter _lastKey = new(64);
     private readonly PooledBufferWriter _compressed = new(4096, TableBuilderBuffers.Bytes);
     private readonly TableProperties _props = new();
+    private readonly TimeProvider _clock;
     private readonly bool _useDeltaEncodingForIndexValues;
     private readonly uint _baseContextChecksum;
     private readonly SliceTransform? _prefixExtractor;
@@ -214,7 +215,7 @@ public sealed partial class BlockBasedTableBuilder : TableBuilder
         _props.ColumnFamilyName = tableBuilderOptions.ColumnFamilyName;
         _props.OldestKeyTime = tableBuilderOptions.OldestKeyTime;
         _props.NewestKeyTime = tableBuilderOptions.NewestKeyTime;
-        _props.FileCreationTime = tableBuilderOptions.FileCreationTime;
+        _clock = tableBuilderOptions.Clock;
         _props.CreationTime = tableBuilderOptions.CreationTime;
         _props.OriginalFileNumber = tableBuilderOptions.FileNumber;
         _props.DbId = tableBuilderOptions.DbId;
@@ -937,6 +938,11 @@ public sealed partial class BlockBasedTableBuilder : TableBuilder
         if (_pc is not null) StopParallelCompression(abort: false);
         _closed = true;
         _props.TailStartOffset = _offset;
+        // BlockBasedTableBuilder::Finish: read the clock when finishing rather than when starting, so that the file
+        // creation time is no earlier than when any entry was added, even for a builder whose input arrives over a long
+        // time (e.g. SstFileWriter).
+        long now = _clock.GetUtcNow().ToUnixTimeSeconds();
+        if (now > 0) _props.FileCreationTime = (ulong)now;
     }
 
     /// <summary>The meta blocks before the range-del block (filter, index, dictionary), after <see cref="FinishDataBlocks"/>.</summary>

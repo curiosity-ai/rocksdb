@@ -127,4 +127,22 @@ public sealed class IngestExternalFileOptions
     /// <see cref="AllowBlockingFlush"/> = false; <see cref="LinkFiles"/> when the source DB is still running.
     /// </summary>
     public bool AllowDbGeneratedFiles { get; set; }
+    /// <summary>
+    /// reject_too_old_file: fail the ingestion with InvalidArgument (no file is ingested, nothing is linked or copied) if
+    /// any file is already too old for the column family to keep without recompaction or deletion, e.g. data that
+    /// should already have gone through a compaction filter. A file is too old if
+    /// <list type="bullet">
+    /// <item>for leveled or universal compaction, the age of its contents, from the creation time recorded in the file
+    /// ("rocksdb.file.creation.time"), exceeds the effective periodic_compaction_seconds (including the RocksDB-picked
+    /// default and, for universal compaction, the effect of ttl), or</item>
+    /// <item>for FIFO compaction, the age of its newest data, as FIFO TTL compaction estimates it (the newest key time
+    /// recorded in the file, else its oldest ancestor time, else its creation time), exceeds ttl.</item>
+    /// </list>
+    /// Nothing is rejected when the applicable limit is 0 (disabled), and a file without the recorded time (e.g. from an
+    /// older SstFileWriter) is not rejected. Leveled ttl is not considered: it only moves data out of the levels above
+    /// the last level. Default false. Ingested files keep the creation and oldest ancestor times they carry (capped at
+    /// the current time), so without this option old data can become due for periodic compaction or TTL soon after
+    /// ingestion.
+    /// </summary>
+    public bool RejectTooOldFile { get; set; }
 }
