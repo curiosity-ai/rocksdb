@@ -534,3 +534,10 @@ Still open from this round:
 - [ ] ArenaSlabPool trimming under memory pressure (a held 128 MiB content slab: 285 MiB idle RSS against native's 136 MiB)
 - [ ] Not ported: sync_file_range errors (ignored), strict_bytes_per_sync (parsed only); first stats_dump at open; flush_started memory_usage
 - [ ] Mosaik side (reported, not changed): 128 MiB content arena overfills the write buffer manager below ~3 GB available; flush thread dies on non-NoSpace background errors and flushes only the default family; Dispose / iterator errors escape on the managed build; empty-value stream deserializer; tracker version key can go backwards; MigrateDatabases vs the tracker family; overridden low-resource file-opening threads; database-wide properties summed per family
+
+## Upstream v11.14.0 catch-up (2026-12-02) — file metadata
+
+- [x] 9d3733d9d: MANIFEST tags 18 / 19 (DB ownership start time, data file provenance), `DataFileProvenance` / `DataFileOrigin` on live file metadata, creation times recorded by the table builder (SstFileWriter, WAL recovery, repair), ingestion / import keep carried times, `RejectTooOldFile`, FIFO TTL of ingested files, temperature copy, ldb `manifest_dump --json`
+- [x] 3993edbf3: secondary keeps its view while a newly switched-to MANIFEST does not list a column family's files yet
+- [x] 9bfe67777: `Logging/JsonWriter` escaping, non-finite numbers as null
+- [ ] 6bc72c508 not applicable (no compaction resume); `temperature_updated_from_file_system` never set (no `UpdateManifestForFilesState`); no mock DB clock for ownership times

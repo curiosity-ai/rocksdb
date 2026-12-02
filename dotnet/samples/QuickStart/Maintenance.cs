@@ -107,7 +107,11 @@ internal static class Maintenance
 
         // ...and ingest it atomically (the file is placed at the lowest level it fits; also works with native SSTs).
         // Several files may overlap: later files in the list win. IngestBehind = true back-fills below existing data.
-        db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true });
+        // RejectTooOldFile refuses a file created longer ago than periodic_compaction_seconds (FIFO: ttl).
+        db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true, RejectTooOldFile = true });
+        // Every live file records how the DB got it and since when the DB holds it (MANIFEST metadata).
+        LiveFileMetadata ingested = db.GetLiveFilesMetadata()[0];
+        Console.WriteLine($"{ingested.DataFileProvenance.Origin} at {ingested.DbOwnershipStartTime}");   // Ingestion at <unix time>
 
         // Replace a whole key range atomically: existing keys in ["bulk:", "bulk;") disappear in the same step as the new
         // file appears (EXPERIMENTAL atomic_replace_range; requires SnapshotConsistency = false).

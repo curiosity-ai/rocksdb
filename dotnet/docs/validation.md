@@ -2967,3 +2967,26 @@ below pass it explicitly (`MosaikProfile.ContentArenaBlockSizeBefore2776`).
   each shard up to one reader).
 - Not measured: the cost of syncing the closed WAL inside the memtable switch (a deliberate deviation) at Mosaik's
   switch rates; power loss on a real disk; SwitchWAL has no 2PC prepared-log handling (Mosaik does not use 2PC).
+
+## Upstream 11.14.0 catch-up: file metadata and recovery (ee13e2a64..v11.14.0)
+
+| Upstream commit | Status | Port | Tests |
+|---|---|---|---|
+| 9d3733d9d Accurate SST file times and DB ownership metadata | ported, with deviations below | NewFile4 custom tags 18 (`db_ownership_start_time`, length-prefixed varint64) and 19 (`data_file_provenance`, length-prefixed varint32), written only when known and safe to ignore (`Db/VersionEdit.cs`); `FileMetaData.DbOwnershipStartTime` / `DataFileProvenance` and `TryGetDbOwnershipStartTime`; `VersionEdit.AddExistingFile` with the moved flag at PromoteL0, trivial moves, ReFitLevel and the dynamic-level migration at open; public `DataFileProvenance` struct / `DataFileOrigin` enum on `LiveFileMetadata`, `LiveFileInfo` and export metadata; the table builder reads `rocksdb.file.creation.time` from the clock in Finish (`TableBuilderOptions.Clock`), so SstFileWriter files, WAL-recovery flushes and repair record it; flush / compaction / remote-compaction outputs record ownership and origin; ingestion and import keep the file's carried times (unknown or future: now) and set Ingestion / Import; `RejectTooOldFile` on `IngestExternalFileOptions` / `ImportColumnFamilyOptions` (periodic_compaction_seconds, FIFO: ttl judged by newest_key_time, else oldest ancestor time, else creation time); FIFO TTL judges ingested files by their creation time; the FIFO temperature copy keeps the creation time, takes a new ownership time and the temperature_copied flag; bottommost_file_compaction_delay uses the ownership start time; repair marks every table `repaired` and WAL-built ones also Flush; ldb `manifest_dump` prints both fields and gains `--json` (DebugJSON) | `Db/FileTimesAndOwnershipTests.cs` (24: encode/decode incl. a reserved bit, exact bytes and position before kTerminate, safe-ignore mask, provenance encoding table, AddExistingFile, ldb verbose / JSON, creation times of SstFileWriter / ingestion / WAL recovery / repair, ingestion and import times, reject_too_old_file for leveled / universal / FIFO, FIFO TTL of an ingested file, ownership of flush / compaction / PromoteL0 / ReFitLevel / trivial move / FIFO temperature copy / repair, persisted across reopen and a MANIFEST rewrite); `RemoteCompactionTests.ManualCompactionRunsRemotely`; compat `Manifest/FileOwnershipCompatTests` (native 11.12 opens a managed MANIFEST carrying both tags, reads, writes, and the port reopens it; field preservation asserted only for native >= 11.14) |
+| 3993edbf3 Secondary keeps its view when catch-up switches to a MANIFEST listing deleted files | ported | `DbImpl.ReadOnly.cs`: the awaiting-file-list sets of ManifestTailer (a column family stops waiting at its first record that sets a log number; ones still awaited from the previous MANIFEST are released by the next-file-number record); catch-up installs nothing for an awaiting column family, and nothing at all while a newly switched-to MANIFEST has not yet shown log number, next file number and last sequence (before: a Corruption after five retries) | `SecondaryManifestTailingTests.SecondaryKeepsViewWhileNewManifestListsNoFilesYet` (a file system showing only the records before the file list of the primary's new MANIFEST: the secondary keeps serving its files, then installs the full state once the rest is visible) |
+| 6bc72c508 Compaction resume fixes | not applicable | the port does not resume compactions: `SubcompactionProgress` is kept as an opaque MANIFEST payload | - |
+| 9bfe67777 JSONWriter escapes strings, non-finite numbers as null | ported | `Logging/JsonWriter.cs` (escapes `"`, `\`, `\b \f \n \r \t`, other control characters as `\u00xx`; NaN / infinities as `null`); EVENT_LOG_v1 helpers delegate to it | `FileTimesAndOwnershipTests.JsonWriterEscapesStrings`, `JsonWriterWritesNonFiniteNumbersAsNull` |
+
+Deviations and limits:
+
+- No DB clock abstraction: the ownership and ingestion times use the system clock (the table builder's clock is a
+  `TimeProvider` seam, set on `SstFileWriter` in tests). Upstream tests that drive a mock DB clock (bottommost delay
+  by ownership time, TTL ages of ingested files) are covered with real past timestamps instead.
+- The `temperature_updated_from_file_system` flag is decoded and printed but never set: the port has no
+  `UpdateManifestForFilesState`.
+- ldb `manifest_dump --json` leaves out `SubcompactionProgress` (opaque in the port).
+- The remote compaction wire format is unchanged upstream; the primary sets ownership (= the output's creation time)
+  and the Compaction origin when installing the outputs.
+- Native libraries before 11.14 write `rocksdb.file.creation.time` = 0 for SstFileWriter files and drop tags 18 / 19
+  when they rewrite the MANIFEST; the compat tests gate on the native version (`Audit4TableReaderCompatTests`,
+  `Audit4ClosingToolsCompatTests` discount the two fields' MANIFEST bytes from `rocksdb.flush.write.bytes`).

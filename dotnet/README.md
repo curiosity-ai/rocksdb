@@ -891,7 +891,11 @@ using (SstFileWriter writer = db.CreateSstFileWriter(db.DefaultColumnFamily))   
 
 // ...and ingest it atomically (the file is placed at the lowest level it fits; also works with native SSTs).
 // Several files may overlap: later files in the list win. IngestBehind = true back-fills below existing data.
-db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true });
+// RejectTooOldFile refuses a file created longer ago than periodic_compaction_seconds (FIFO: ttl).
+db.IngestExternalFiles([sstPath], new IngestExternalFileOptions { MoveFiles = true, RejectTooOldFile = true });
+// Every live file records how the DB got it and since when the DB holds it (MANIFEST metadata).
+LiveFileMetadata ingested = db.GetLiveFilesMetadata()[0];
+Console.WriteLine($"{ingested.DataFileProvenance.Origin} at {ingested.DbOwnershipStartTime}");   // Ingestion at <unix time>
 
 // Replace a whole key range atomically: existing keys in ["bulk:", "bulk;") disappear in the same step as the new
 // file appears (EXPERIMENTAL atomic_replace_range; requires SnapshotConsistency = false).
@@ -1164,7 +1168,9 @@ the write stall, blob and block-cache (entry stats) properties; unknown names, a
 return null. `TryGetIntProperty` / `GetIntProperty` / `TryGetAggregatedIntProperty` compute numeric properties without a
 string. `KeyMayExist`, `GetApproximateSizes` (also into a `Span<ulong>`), `GetApproximateMemTableStats`,
 `GetLiveFilesMetadata` (also refilling a caller's list), `VisitLiveFiles` (each file as a `LiveFileInfo` ref struct,
-nothing allocated) and `GetPropertiesOfAllTables` are also available. `ColumnFamilies` returns a cached read-only
+nothing allocated) and `GetPropertiesOfAllTables` are also available; each live file carries its creation time and,
+since 11.14, `DbOwnershipStartTime` and `DataFileProvenance` (origin: flush, compaction, ingestion or import, plus
+whether it was moved between levels, copied for a temperature change or recorded by repair). `ColumnFamilies` returns a cached read-only
 snapshot.
 
 `PerfContext` explains the cost of single operations on the calling thread, like upstream's perf context:
