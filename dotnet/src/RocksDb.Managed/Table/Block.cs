@@ -173,6 +173,78 @@ public sealed class Block : IDisposable
         CommonPrefixLength = numRestarts > 0 && keysEnd > 0 ? (int)Coding.DecodeFixed32(data[RestartOffset..]) : 0;
     }
 
+    /// <summary>
+    /// Port of Block::InitializeDataBlockCommonPrefixCheck (upstream #15556): whether the last key of this data block
+    /// (internal keys) has a user key shorter than the block's common prefix, i.e. the stored prefix extends past a user
+    /// key into its internal key footer. RocksDB 11.10 through 11.13 could write such format_version=8 blocks with
+    /// ReverseBytewiseComparator. The writer limits the prefix to the user key of every restart key, so only keys after
+    /// the last restart point can be shorter than the prefix, and such a key can only be followed by other versions of
+    /// its user key: checking the last key is enough, which takes decoding the entry headers of the last restart
+    /// interval. Malformed entries return false (iterators report the corruption).
+    /// <para>
+    /// Upstream uses the result to make iterators on such blocks seek by comparing full keys instead of the
+    /// prefix-optimized seek. The managed <see cref="BlockIter"/> always compares reconstructed full keys, so it reads
+    /// such blocks correctly without this check; it is kept for diagnostics and tests.
+    /// </para>
+    /// </summary>
+    internal bool DataBlockLastUserKeyShorterThanCommonPrefix()
+    {
+        int prefix = CommonPrefixLength;
+        if (prefix == 0 || _length == 0 || NumRestarts == 0) return false;
+        ReadOnlySpan<byte> data = Data;
+        int p = (int)GetRestartPoint(NumRestarts - 1);
+        int limit = KeysEndOffset;
+        bool separated = ValuesSectionOffset >= 0;
+        long lastKeySize = long.MaxValue;
+        bool atRestart = true;
+        while (p < limit)
+        {
+            ReadOnlySpan<byte> rest = data[p..limit];
+            int before = rest.Length;
+            if (!Coding.GetVarint32(ref rest, out uint shared) || !Coding.GetVarint32(ref rest, out uint nonShared)
+                || !Coding.GetVarint32(ref rest, out uint valueLength))
+            {
+                return false;
+            }
+            // With separated KV storage, a restart entry also encodes its value offset, and values are stored apart.
+            if (separated && atRestart && !Coding.GetVarint32(ref rest, out _)) return false;
+            p += before - rest.Length;
+            ulong skip = (ulong)nonShared + (separated ? 0UL : valueLength);
+            if (skip > (ulong)(limit - p)) return false;
+            p += (int)skip;
+            // A restart entry stores its key without the common prefix; other entries the bytes not shared with the
+            // previous key.
+            lastKeySize = (long)(shared == 0 ? (uint)prefix : shared) + nonShared;
+            atRestart = false;
+        }
+        return lastKeySize < (long)prefix + Db.DbFormat.InternalKeyFooterSize;
+    }
+
+    /// <summary>
+    /// Port of Block::InitializeIndexBlockCommonPrefixCheck (upstream #15556): <see
+    /// cref="DataBlockLastUserKeyShorterThanCommonPrefix"/> for an index block (or filter partition index block) read
+    /// with the given iterator parameters. Index blocks of user keys need no check: their writer counted only user key
+    /// bytes as shared. Skipping an index entry can require decoding its value, so the last key is found with an
+    /// iterator.
+    /// </summary>
+    internal bool IndexBlockLastUserKeyShorterThanCommonPrefix(Db.InternalKeyComparator icmp, bool keyIncludesSeq, bool valueIsFull,
+        bool haveFirstKey, bool valueDeltaEscape)
+    {
+        int prefix = CommonPrefixLength;
+        if (prefix == 0 || _length == 0 || NumRestarts == 0 || !keyIncludesSeq) return false;
+        using var it = new BlockIter();
+        it.InitializeIndexUnchecked(this, icmp, keyIncludesSeq, valueIsFull, haveFirstKey, valueDeltaEscape);
+        try
+        {
+            it.SeekToLast();
+        }
+        catch (RocksDbException)
+        {
+            return false; // Corruption is reported when an iterator parses the entry
+        }
+        return it.Valid && it.Key.Length < prefix + Db.DbFormat.InternalKeyFooterSize;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal uint GetRestartPoint(int index) => Coding.DecodeFixed32(new ReadOnlySpan<byte>(_buffer, RestartOffset + index * 4, 4));
 
