@@ -45,6 +45,16 @@ internal sealed partial class DbImpl
     private string? _currentFilePath;
     // Secondary: position in the primary's current MANIFEST + replayed state. Guarded by _catchUpLock.
     private SecondaryManifestTailer? _manifestTailer;
+    // ManifestTailer::cfs_awaiting_file_list_ (3993edbf3): column families whose state was restarted to replay a new
+    // MANIFEST and that have not yet applied the record in it that lists their files. Catch-up installs no version for
+    // them (they keep their previously installed one). Guarded by _catchUpLock (or open).
+    private readonly HashSet<uint> _cfsAwaitingFileList = new();
+    // ManifestTailer::cfs_awaiting_from_previous_manifest_: those that were awaiting their file list when the tailer
+    // switched to the current MANIFEST and that it has not added again.
+    private readonly HashSet<uint> _cfsAwaitingFromPreviousManifest = new();
+    // The last state TailManifest returned: still what the secondary serves while a new MANIFEST it switched to has not
+    // yet shown the records every state needs (3993edbf3). Guarded by _catchUpLock (or open).
+    private RecoveredVersionState? _lastTailedState;
     private int _secondaryManifestOpens;
     // Secondary: a column family's new version was not installed because a file was missing (retried by the next
     // catch-up even when the MANIFEST did not change). Guarded by _catchUpLock.
@@ -267,6 +277,11 @@ internal sealed partial class DbImpl
                 var reader = new FragmentBufferedLogReader(ManifestFileSystem.OpenSequential(path), reporter, checksum: true, logNumber: 0);
                 tailer = new SecondaryManifestTailer(manifestNumber, reader, reporter, new ManifestReplayer(_comparatorResolver));
                 _manifestTailer = tailer;
+                // ManifestTailer::PrepareToReadNewManifest + Initialize: the default column family's state restarts
+                // from empty and waits for the new MANIFEST's snapshot to list its files.
+                _cfsAwaitingFromPreviousManifest.Clear();
+                _cfsAwaitingFromPreviousManifest.UnionWith(_cfsAwaitingFileList);
+                AwaitFileList(0);
                 Interlocked.Increment(ref _secondaryManifestOpens);
                 changed = true;
             }
@@ -275,7 +290,9 @@ internal sealed partial class DbImpl
         while (tailer.Reader.TryReadRecord(out ReadOnlySpan<byte> record))
         {
             if (tailer.Reporter.Error is not null) break;
-            tailer.Replayer.Apply(VersionEdit.DecodeFrom(record));
+            VersionEdit edit = VersionEdit.DecodeFrom(record);
+            tailer.Replayer.Apply(edit);
+            TrackFileListAwaited(edit);
             applied++;
         }
         if (tailer.Reporter.Error is { } error) throw error;
@@ -285,8 +302,20 @@ internal sealed partial class DbImpl
             changed = true;
         }
         // CurrentState validates and re-sorts the levels: only needed after new edits.
-        if (changed) tailer.State = tailer.Replayer.CurrentState();
-        return tailer.State!;
+        if (changed)
+        {
+            if (!tailer.Replayer.HasRequiredFields && _lastTailedState is { } previous)
+            {
+                // ManifestTailer keeps the installed versions (its CheckIterationResult does not require these fields):
+                // a new MANIFEST whose snapshot is only partly visible yet (its next file number comes last) is not a
+                // point in time of the primary. Nothing to install until more of it is read.
+                changed = false;
+                return previous;
+            }
+            tailer.State = tailer.Replayer.CurrentState();
+            _lastTailedState = tailer.State;
+        }
+        return tailer.State ?? _lastTailedState!;
     }
 
     /// <summary>
@@ -324,6 +353,31 @@ internal sealed partial class DbImpl
         }
         manifestNumber = v;
         return true;
+    }
+
+    /// <summary>ManifestTailer::AwaitFileList.</summary>
+    private void AwaitFileList(uint cfId)
+    {
+        _cfsAwaitingFileList.Add(cfId);
+        _cfsAwaitingFromPreviousManifest.Remove(cfId);
+    }
+
+    /// <summary>
+    /// The bookkeeping of ManifestTailer::OnColumnFamilyAdd / ApplyVersionEdit (3993edbf3). A column family add restarts
+    /// that column family's state. VersionSet::WriteCurrentStateToManifest lists a column family's files in the first
+    /// record for it that sets a log number (the records before it set none), which ends the wait. The snapshot that
+    /// opens a MANIFEST sets no next file number and every record after it does; the snapshot leaves out only dropped
+    /// column families, so the ones still awaited from the previous MANIFEST and not added again stop waiting then.
+    /// </summary>
+    private void TrackFileListAwaited(VersionEdit edit)
+    {
+        if (edit.IsColumnFamilyAdd) AwaitFileList(edit.ColumnFamily);
+        else if (edit.LogNumber.HasValue) _cfsAwaitingFileList.Remove(edit.ColumnFamily);
+        if (edit.NextFileNumber.HasValue)
+        {
+            foreach (uint cfId in _cfsAwaitingFromPreviousManifest) _cfsAwaitingFileList.Remove(cfId);
+            _cfsAwaitingFromPreviousManifest.Clear();
+        }
     }
 
     private void DisposeManifestTailer()
@@ -413,6 +467,12 @@ internal sealed partial class DbImpl
                     if (c.Id == cfd.Id) cf = c;
                 }
                 if (cf is null) continue; // dropped by the primary: keep serving the last state
+                // ManifestTailer::BuilderHoldsPointInTime (3993edbf3): the catch-up switched to a new MANIFEST whose
+                // records read so far do not list this column family's files yet (e.g. a file system showing only part
+                // of the new MANIFEST). Its replayed state is empty, not a point in time of the primary: keep the
+                // installed version (and its log number, so the memtables stay consistent with it) until a later record
+                // or MANIFEST completes it.
+                if (_cfsAwaitingFileList.Contains(cfd.Id)) continue;
                 if (!SameFiles(cfd.Current.Storage, cf))
                 {
                     // ManifestTailer::VerifyFile: install only a version whose new files all exist.
