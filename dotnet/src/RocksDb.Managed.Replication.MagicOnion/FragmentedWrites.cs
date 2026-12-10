@@ -345,51 +345,46 @@ internal static class FragmentedWriteClient
         if (payloadBytes > Array.MaxLength)
             throw new LargeWriteException(LargeWriteError.TooLarge, "a write of " + payloadBytes + " bytes does not fit into one buffer", null);
         int total = (int)payloadBytes;
-        byte[] buffer = RocksArrayPool<byte>.Shared.Rent(total);
+        // The payload's own array, not a pooled one: a write sent in pieces is larger than a message by definition, and the
+        // pool keeps returned arrays of up to 1 GB until memory pressure trims it (see FragmentBuffer).
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(total);
+        int keyLength = Encoding.UTF8.GetBytes(key, buffer);
+        int written = keyLength + Encoding.UTF8.GetBytes(value, buffer.AsSpan(keyLength));
+        if (written != total) throw new InvalidOperationException("encoded " + written + " bytes, expected " + total);
         try
         {
-            int keyLength = Encoding.UTF8.GetBytes(key, buffer);
-            int written = keyLength + Encoding.UTF8.GetBytes(value, buffer.AsSpan(keyLength));
-            if (written != total) throw new InvalidOperationException("encoded " + written + " bytes, expected " + total);
+            using ClientStreamingResult<WriteFragmentDto, TResult> call = await open().ConfigureAwait(false);
             try
             {
-                using ClientStreamingResult<WriteFragmentDto, TResult> call = await open().ConfigureAwait(false);
+                for (int offset = 0; offset < total; offset += options.MaxChunkBytes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int n = Math.Min(options.MaxChunkBytes, total - offset);
+                    // The buffer is not touched until the awaited write returns: nothing is copied before serialization.
+                    await call.RequestStream.WriteAsync(new WriteFragmentDto { TotalLength = total, KeyLength = keyLength, Offset = offset, Data = buffer.AsMemory(offset, n) })
+                        .ConfigureAwait(false);
+                }
+                await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                // The node ended the call while pieces were still being sent (a refusal, or it went away): the
+                // call's status says which. If the call has none to give, the write error is the answer.
                 try
                 {
-                    for (int offset = 0; offset < total; offset += options.MaxChunkBytes)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        int n = Math.Min(options.MaxChunkBytes, total - offset);
-                        // The buffer is not touched until the awaited write returns: nothing is copied before serialization.
-                        await call.RequestStream.WriteAsync(new WriteFragmentDto { TotalLength = total, KeyLength = keyLength, Offset = offset, Data = buffer.AsMemory(offset, n) })
-                            .ConfigureAwait(false);
-                    }
-                    await call.RequestStream.CompleteAsync().ConfigureAwait(false);
+                    await call.ResponseAsync.ConfigureAwait(false);
                 }
-                catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                catch (RpcException status)
                 {
-                    // The node ended the call while pieces were still being sent (a refusal, or it went away): the
-                    // call's status says which. If the call has none to give, the write error is the answer.
-                    try
-                    {
-                        await call.ResponseAsync.ConfigureAwait(false);
-                    }
-                    catch (RpcException status)
-                    {
-                        throw Map(status) ?? (Exception)status;
-                    }
-                    throw;
+                    throw Map(status) ?? (Exception)status;
                 }
-                return await call.ResponseAsync.ConfigureAwait(false);
+                throw;
             }
-            catch (RpcException e) when (Map(e) is { } mapped)
-            {
-                throw mapped;
-            }
+            return await call.ResponseAsync.ConfigureAwait(false);
         }
-        finally
+        catch (RpcException e) when (Map(e) is { } mapped)
         {
-            RocksArrayPool<byte>.Shared.Return(buffer);
+            throw mapped;
         }
     }
 

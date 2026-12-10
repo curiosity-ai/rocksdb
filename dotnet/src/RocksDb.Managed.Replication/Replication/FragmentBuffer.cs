@@ -2,8 +2,11 @@ namespace RocksDb.Managed.Replication;
 
 /// <summary>
 /// The receiving side of a payload sent in pieces (a large write batch on a WAL stream, a large client write): one
-/// buffer of the announced total length, rented from <see cref="RocksArrayPool{T}.Shared"/>, filled strictly in order.
-/// The receiver holds the whole payload in memory - the pieces only keep every single message small.
+/// buffer of the announced total length, filled strictly in order. The receiver holds the whole payload in memory - the
+/// pieces only keep every single message small. The buffer is allocated for the payload and dropped on
+/// <see cref="Release"/>, not pooled: a payload sent in pieces is larger than a message by definition, and
+/// <see cref="RocksArrayPool{T}"/> keeps returned arrays of up to 1 GB until memory pressure trims it, so a pooled
+/// buffer would pin the largest payload a receiver ever took long after it was applied.
 /// Not thread-safe.
 /// </summary>
 public sealed class FragmentBuffer : IDisposable
@@ -31,7 +34,7 @@ public sealed class FragmentBuffer : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(totalLength);
         Release();
-        _buffer = RocksArrayPool<byte>.Shared.Rent(totalLength);
+        _buffer = GC.AllocateUninitializedArray<byte>(totalLength);
         _total = totalLength;
     }
 
@@ -47,14 +50,12 @@ public sealed class FragmentBuffer : IDisposable
         return true;
     }
 
-    /// <summary>Returns the buffer to the pool. Idempotent.</summary>
+    /// <summary>Drops the buffer (the garbage collector reclaims it). Idempotent.</summary>
     public void Release()
     {
-        byte[]? b = _buffer;
         _buffer = null;
         _total = 0;
         _received = 0;
-        if (b is not null) RocksArrayPool<byte>.Shared.Return(b);
     }
 
     public void Dispose() => Release();

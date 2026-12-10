@@ -97,6 +97,11 @@ public sealed class WalTailer : IDisposable
     }
     private TransactionLogIterator? _iterator;
     private byte[] _buffer;
+    // The buffer comes from the pool while chunks fit the chunk size. A single write batch larger than that gets an
+    // array of its own, dropped when the next read starts (its chunk is no longer valid then): kept, or handed back to
+    // the pool (which holds returned arrays of up to 1 GB until memory pressure trims it), it would pin the largest
+    // batch the stream ever carried for as long as the stream lives.
+    private bool _bufferIsPooled = true;
     private ulong _nextSequenceNumber;
     // The next sequence number at which the iterator was reopened to confirm damaged WAL data (HandleDamagedTail).
     private ulong _damageCheckedAt = ulong.MaxValue;
@@ -159,6 +164,11 @@ public sealed class WalTailer : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         chunk = default;
+        if (!_bufferIsPooled)
+        {
+            _buffer = RocksArrayPool<byte>.Shared.Rent(Math.Min(_maxChunkBytes, 64 * 1024));
+            _bufferIsPooled = true;
+        }
         if (_iterator is null)
         {
             // Asking for a sequence number the database has not reached is an error, not an empty iterator.
@@ -343,12 +353,23 @@ public sealed class WalTailer : IDisposable
         // A serialized write batch is one array.
         if (length > Array.MaxLength)
             throw new RocksDbException(StatusCode.InvalidArgument, "Invalid argument: a WAL chunk of " + length + " bytes does not fit into one buffer");
-        long size = Math.Max(_buffer.Length, 1);
-        while (size < length) size *= 2;
-        byte[] bigger = RocksArrayPool<byte>.Shared.Rent((int)Math.Min(size, Array.MaxLength));
+        byte[] bigger;
+        bool pooled = length <= _maxChunkBytes;
+        if (pooled)
+        {
+            long size = Math.Max(_buffer.Length, 1);
+            while (size < length) size *= 2;
+            bigger = RocksArrayPool<byte>.Shared.Rent((int)Math.Min(size, Array.MaxLength));
+        }
+        else
+        {
+            // One batch larger than the chunk size: its own array, never pooled (see _bufferIsPooled).
+            bigger = GC.AllocateUninitializedArray<byte>((int)length);
+        }
         _buffer.AsSpan().CopyTo(bigger);
-        RocksArrayPool<byte>.Shared.Return(_buffer);
+        if (_bufferIsPooled) RocksArrayPool<byte>.Shared.Return(_buffer);
         _buffer = bigger;
+        _bufferIsPooled = pooled;
     }
 
     public void Dispose()
@@ -357,7 +378,7 @@ public sealed class WalTailer : IDisposable
         _disposed = true;
         _iterator?.Dispose();
         _iterator = null;
-        RocksArrayPool<byte>.Shared.Return(_buffer);
+        if (_bufferIsPooled) RocksArrayPool<byte>.Shared.Return(_buffer);
         _buffer = [];
     }
 }

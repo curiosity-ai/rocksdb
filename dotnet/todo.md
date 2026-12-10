@@ -247,6 +247,10 @@ Legend: S/M/L = rough size. [~] = agent working on it.
   - [x] ingestion atomic_replace_range (incl. universal partial overlap via range-tombstone SST, power-loss sweep), blob direct-write checksums, backups verify against the DB's crc32c checksums (identical shared_checksum lines to native), blob I/O histograms
 - Replication / secondary
   - [x] secondary tails the MANIFEST incrementally (native<->managed secondary compat), Raft network-partition tests, switchover hold trimmed (probe promote, 3 fewer fsyncs), replication benchmarks (bench/RocksDb.Managed.Replication.Benchmarks)
+  - [x] a write batch larger than a WAL chunk no longer pins its buffer: `WalTailer` gives it an unpooled array dropped
+    at the next read, and `FragmentBuffer` / `FragmentedWrites.UploadAsync` allocate the payload instead of renting it
+    from `RocksArrayPool` (which keeps arrays of up to 1 GB until memory pressure). Seen downstream as 2 x 134 MB idle
+    per primary with 64 MB batches (`LargeBatchBufferTests`, both fail without the fix)
   - [x] secondary verifies new files before installing a version
   - [x] switchover hold re-measured quietly (in-process p50 4.6-6.1 ms; multi-process median 27 ms)
   - [x] replica keeps up at max rate: large chunks inserted into the memtable in parallel ranges (WriteOptions.MemtableInsertParallelism, replica default min(cores,4)); lag p50 39-268 ms -> 5-8 ms
