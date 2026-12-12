@@ -1,0 +1,73 @@
+# Cloud cluster soak test (`tools/RocksDb.Managed.Cloud.Soak`)
+
+A multi-hour fault-injection test of `RocksDb.Managed.Cloud` + `RocksDb.Managed.Cloud.Cluster` against each provider's
+emulator, through the providers' official SDKs. One orchestrator process per provider runs:
+
+```
+                  chaos proxy n0->n1, n1->n0, ... (6, one per direction of every node pair)
+     n0 <-------------------------------------------------------> n1 <-----> n2      (TcpClusterNetwork)
+      |                                                            |          |
+ chaos proxy store-n0                                  store-n1   store-n2           (+ GCS upload proxy)
+      \____________________________________________________________|__________/
+                                      emulator (moto | Azurite | fake-gcs-server)
+```
+
+* **Three node processes** (`soak node`), each a `CloudClusterNode` with its own directory, a bounded 8 MiB local SST
+  cache (so evictions and ranged reads happen), 256 KiB memtables (frequent flushes and compactions, so constant
+  uploads, MANIFEST rolls and deletes), a 3 s lease, and the TCP transport.
+* **Chaos TCP proxies** in front of the object store (one per node) and on every node-to-node link. They inject latency
+  and jitter, connection resets on the way up (the request never arrives) and on the way down (the server applied the
+  request but the client never hears so: indeterminate outcomes), blackholes (the client hangs until its SDK timeout)
+  and refused connections.
+* **Checked workload.** Four writers send batches of 1-16 puts and deletes to the leader. Each writer owns a quarter of
+  the 8,000 keys, so the order of updates to every key is known. Values carry their key, writer, counter and a
+  checksum. The model keeps, for every key, the set of values it may hold:
+  * an acknowledged write replaces the set;
+  * an indeterminate one (timeout, transport error, `NotLeaderException` with `WriteMayHaveBeenApplied`) adds to it;
+  * a rejected one changes nothing.
+* **Faults**, one every 5-25 s (each fault is undone before the next):
+
+| Fault | What happens |
+|---|---|
+| `kill-leader` / `kill-follower` | SIGKILL, restart after 5-30 s |
+| `restart-graceful` | SIGTERM (lease released), restart |
+| `step-down` | planned hand-over on the leader |
+| `partition` | a node (usually the leader) cut off from its peers, by blackhole or refused connections, 5-30 s |
+| `store-latency` | 50-800 ms + jitter on the object store for one node or all |
+| `store-resets` | 2-25 % of chunks reset, both directions, for one node or all |
+| `store-outage` | object store blackholed for one node or all, 3-20 s |
+| `peer-latency` | 20-400 ms + jitter on every node-to-node link |
+| `kill-majority` | SIGKILL two of three nodes (no quorum), restart |
+| `kill-all` | SIGKILL every node (full cluster restart through lease expiry) |
+
+## Checks
+
+* **During the run.** Writers re-read some of their own keys from the leader after every 25 batches. Each value must be
+  in the key's set, so no acknowledged write may be lost and no update may come back from the dead. A deposed leader
+  that has not noticed yet may serve stale reads, so a mismatch is re-checked for 5 s before it counts. Random reads on
+  random nodes must return well-formed values: right checksum and key, and a counter the writer had issued (no corrupted
+  or foreign data).
+* **At the end.** Faults stop and the cluster is healed. Every key on the leader is checked against the model, and every
+  follower must converge to exactly the leader's contents within 2 minutes. The nodes are then stopped gracefully, the
+  cloud database is migrated with `CloudMigration.MigrateToLocalAsync` into the last leader's directory (whose WAL holds
+  what was not flushed), opened as a plain local database and compared key by key.
+
+## Running
+
+```bash
+eval "$(tools/cloud-emulators.sh start)"; tools/cloud-emulators.sh stop   # or just have moto_server / azurite-blob / fake-gcs-server on PATH
+dotnet build tools/RocksDb.Managed.Cloud.Soak -c Release
+B=tools/RocksDb.Managed.Cloud.Soak/bin/Release/net10.0/RocksDb.Managed.Cloud.Soak
+DOTNET_ROOT=~/.dotnet $B run --provider s3    --duration 4h --base-port 20000 --out /data/soak-s3
+DOTNET_ROOT=~/.dotnet $B run --provider azure --duration 4h --base-port 21000 --out /data/soak-azure
+DOTNET_ROOT=~/.dotnet $B run --provider gcs   --duration 4h --base-port 22000 --out /data/soak-gcs   # FAKE_GCS_SERVER=/path if not on PATH
+```
+
+Options: `--seed n` (fault schedule and workload), `--lease-ms` (default 3000). Each run starts its own emulator on the
+base port and uses the next ~30 ports. Output: `soak.log` (events, PROGRESS lines every minute, violations),
+`node-*.log`, `emulator.log`, `report.json`. The exit code is 0 only when there were no violations and the final
+verification passed.
+
+## Results
+
+See "Results (2026-12-12)" below, filled in from the runs' `report.json`.

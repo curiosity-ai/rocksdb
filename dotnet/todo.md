@@ -567,3 +567,18 @@ See docs/validation.md "Upstream 11.14.0 catch-up: compaction, blob and options 
 - [ ] Multi-scan parallel prefetched-block decompression on a bounded executor (#15409, experimental)
 - [ ] Experimental live tuning (#15563) and the trace analyzer library API (#15561, #15564; no managed trace analyzer)
 - [ ] `SkipMissingBlobFiles` in a db_stress-like soak (upstream added a db_stress flag)
+
+## Cloud storage and cloud cluster (2026-12-12)
+
+See src/RocksDb.Managed.Cloud/README.md, src/RocksDb.Managed.Cloud.Cluster/README.md, docs/cloud-soak.md.
+
+- [x] `CloudFileSystem`: SST/blob/OPTIONS/MANIFEST/CURRENT/IDENTITY in an object store, WAL/LOCK/LOG local; background uploads with a MANIFEST upload barrier; epochs + conditional CLOUDMANIFEST fencing; delayed deletes; unlimited / bounded / zero local cache with ranged reads; readers with `RefreshAsync`
+- [x] Providers on the official SDKs: S3 (`AWSSDK.S3`), Azure (`Azure.Storage.Blobs`), GCS (`Google.Cloud.Storage.V1`); conformance + scenarios on moto, Azurite, fake-gcs-server
+- [x] `CloudMigration`: local -> cloud in place (WAL kept), copy of a running database, cloud -> local, destroy
+- [x] Cluster: object-store lease, promises + WAL catch-up from a majority, majority-acknowledged WAL shipping, secondary-instance read replicas sharing the SST objects, step-down on background errors / lost majority, TCP transport
+- [x] Chaos soak tool (multi-process, SIGKILL, chaos proxies on store and peer links)
+- [ ] Azure: MANIFEST as an append blob (no whole-object re-upload per sync)
+- [ ] gRPC/mTLS transport for the cloud cluster (the TCP transport is unauthenticated)
+- [ ] Linearizable reads on the leader (read index / lease reads); followers are eventually consistent
+- [ ] Persistent secondary cache for range-read blocks (survives restarts with a bounded local cache)
+- [ ] Column families other than default on followers use default options (fine for reads; document per-CF comparators)

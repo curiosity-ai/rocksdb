@@ -268,4 +268,76 @@ public sealed class ClusterTests
         foreach (CloudClusterNode n in c.Nodes.Values) await EventuallyHasRangeAsync(n, 0, 200);
         await CloudMigration.DestroyAsync(new CloudStorageOptions { Store = store!, Prefix = c.Prefix }, CancellationToken.None);
     }
+
+    [TestMethod]
+    public async Task ReplicatesAndFailsOverOverTcp()
+    {
+        var store = new InMemoryObjectStore();
+        using var dir = new TempDir("tcp");
+        string[] ids = ["t0", "t1", "t2"];
+        var servers = new Dictionary<string, TcpClusterServer>();
+        foreach (string id in ids) servers[id] = new TcpClusterServer(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), null);
+        var nodes = new Dictionary<string, CloudClusterNode>();
+        var networks = new List<TcpClusterNetwork>();
+        try
+        {
+            foreach (string id in ids)
+            {
+                var peers = new Dictionary<string, string>();
+                foreach (string other in ids)
+                {
+                    if (other != id) peers[other] = "127.0.0.1:" + servers[other].EndPoint.Port;
+                }
+                var network = new TcpClusterNetwork(peers, TimeSpan.FromSeconds(2));
+                networks.Add(network);
+                CloudClusterNode node = await CloudClusterNode.StartAsync(new CloudClusterOptions
+                {
+                    NodeId = id,
+                    Members = ids,
+                    LocalPath = dir.Sub(id),
+                    Cloud = new CloudStorageOptions { Store = store, Prefix = "tcp/" },
+                    LeaseDuration = TimeSpan.FromMilliseconds(800),
+                    CatchUpInterval = TimeSpan.FromMilliseconds(10),
+                    RefreshInterval = TimeSpan.FromMilliseconds(200),
+                }, network, CancellationToken.None);
+                servers[id].Attach(node);
+                nodes[id] = node;
+            }
+            CloudClusterNode leader = await WaitForAsync(nodes.Values);
+            await PutRangeAsync(leader, 0, 100);
+            foreach (CloudClusterNode n in nodes.Values) await EventuallyHasRangeAsync(n, 0, 100);
+
+            // Crash the leader and close its port: the others elect a new leader over TCP and keep every write.
+            string old = leader.NodeId;
+            await leader.CrashAsync();
+            await servers[old].DisposeAsync();
+            servers.Remove(old);
+            nodes.Remove(old);
+            CloudClusterNode next = await WaitForAsync(nodes.Values);
+            await EventuallyHasRangeAsync(next, 0, 100);
+            await PutRangeAsync(next, 100, 20);
+            foreach (CloudClusterNode n in nodes.Values) await EventuallyHasRangeAsync(n, 0, 120);
+        }
+        finally
+        {
+            foreach (CloudClusterNode n in nodes.Values) await n.DisposeAsync();
+            foreach (TcpClusterServer s in servers.Values) await s.DisposeAsync();
+            foreach (TcpClusterNetwork n in networks) n.Dispose();
+        }
+
+        static async Task<CloudClusterNode> WaitForAsync(IEnumerable<CloudClusterNode> candidates)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                foreach (CloudClusterNode n in candidates)
+                {
+                    if (n.IsLeader) return n;
+                }
+                await Task.Delay(20);
+            }
+            Assert.Fail("no leader over TCP");
+            return null!;
+        }
+    }
 }
