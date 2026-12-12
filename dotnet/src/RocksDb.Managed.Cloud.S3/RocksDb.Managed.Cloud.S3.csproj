@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RocksDb.Managed.Cloud.S3</RootNamespace>
+    <AssemblyName>RocksDb.Managed.Cloud.S3</AssemblyName>
+    <Description>Amazon S3 (and S3-compatible stores) object store for RocksDb.Managed.Cloud, on the official AWS SDK.</Description>
+    <PackageTags>$(PackageTags);cloud</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+    <PackageReference Include="AWSSDK.S3" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

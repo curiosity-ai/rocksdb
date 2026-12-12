@@ -10,6 +10,10 @@
     <PackageVersion Include="MagicOnion.Client" Version="7.10.0" />
     <!-- Pinned above MagicOnion's transitive 3.1.4, which has published advisories (NU1902). -->
     <PackageVersion Include="MessagePack" Version="3.1.12" />
+    <!-- Cloud object stores (RocksDb.Managed.Cloud.*): the providers' official SDKs. -->
+    <PackageVersion Include="AWSSDK.S3" Version="4.1.4.3" />
+    <PackageVersion Include="Azure.Storage.Blobs" Version="12.30.2" />
+    <PackageVersion Include="Google.Cloud.Storage.V1" Version="5.1.0" />
     <!-- Tests / benchmarks -->
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
     <PackageVersion Include="MSTest" Version="4.5.2" />

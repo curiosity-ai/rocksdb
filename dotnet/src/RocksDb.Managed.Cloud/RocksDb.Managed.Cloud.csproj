@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RocksDb.Managed.Cloud</RootNamespace>
+    <AssemblyName>RocksDb.Managed.Cloud</AssemblyName>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Cloud storage for RocksDb.Managed: SST, blob and MANIFEST files live in an object store (S3, Azure Blob Storage, Google Cloud Storage), the WAL stays on local disk.</Description>
+    <PackageTags>$(PackageTags);cloud;s3;azure;gcs</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RocksDb.Managed\RocksDb.Managed.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RocksDb.Managed.Cloud.Tests" />
+    <InternalsVisibleTo Include="RocksDb.Managed.Cloud.Cluster" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>
