@@ -57,11 +57,27 @@ public enum WriteAcknowledgement
 /// <summary>Thrown by write operations on a node that is not the leader (or stopped being the leader).</summary>
 public sealed class NotLeaderException : InvalidOperationException
 {
+    /// <summary>Creates the exception for a write that was refused before it was applied.</summary>
+    public NotLeaderException(string message, string? leaderHint) : this(message, leaderHint, writeMayHaveBeenApplied: false)
+    {
+    }
+
     /// <summary>Creates the exception.</summary>
-    public NotLeaderException(string message, string? leaderHint) : base(message) => LeaderHint = leaderHint;
+    public NotLeaderException(string message, string? leaderHint, bool writeMayHaveBeenApplied) : base(message)
+    {
+        LeaderHint = leaderHint;
+        WriteMayHaveBeenApplied = writeMayHaveBeenApplied;
+    }
 
     /// <summary>The node believed to be the leader, if known.</summary>
     public string? LeaderHint { get; }
+
+    /// <summary>
+    /// False: the write was refused before it was applied (retry it on the leader). True: the node lost leadership while
+    /// the write waited for its acknowledgements; it is in this node's WAL and may or may not survive (an indeterminate
+    /// outcome, like a timeout).
+    /// </summary>
+    public bool WriteMayHaveBeenApplied { get; }
 }
 
 // ---- protocol -------------------------------------------------------------------------------------------------------

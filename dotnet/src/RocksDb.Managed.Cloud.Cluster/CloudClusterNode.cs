@@ -247,6 +247,22 @@ public sealed class CloudClusterNode : IAsyncDisposable
                 long now = Environment.TickCount64;
                 if (Role == CloudClusterRole.Leader)
                 {
+                    if (Volatile.Read(ref _db)?.Database.BackgroundError is { } bgError)
+                    {
+                        // The writer stopped (e.g. an upload failed during an object store outage): hand over and reopen;
+                        // the next leader (possibly this node again) recovers from the WAL.
+                        LastError = bgError;
+                        await _gate.WaitAsync(ct).ConfigureAwait(false);
+                        try
+                        {
+                            await StepDownLockedAsync("background error: " + bgError.Message, release: true, ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _gate.Release();
+                        }
+                        continue;
+                    }
                     if (now - lastLease >= (long)(_options.LeaseDuration / 3).TotalMilliseconds)
                     {
                         lastLease = now;
@@ -625,7 +641,7 @@ public sealed class CloudClusterNode : IAsyncDisposable
         {
             await CloseDatabaseLockedAsync().ConfigureAwait(false);
             CloudFileSystem fs = await CloudFileSystem.OpenAsync(_dir, WriterOptions(), CloudOpenMode.Writer, ct).ConfigureAwait(false);
-            CloudDatabase db = await CloudDatabase.OpenOnAsync(fs, _options.DbOptions, null, ct).ConfigureAwait(false);
+            CloudDatabase db = await CloudDatabase.OpenOnAsync(fs, _options.DbOptions, _options.ColumnFamilies, ct).ConfigureAwait(false);
             // Everything recovered from older leaders' WALs goes into the object store before this term's first write, so
             // followers can drop those WALs and nothing depends on them any more.
             await db.Database.FlushAsync(ct).ConfigureAwait(false);
@@ -671,7 +687,7 @@ public sealed class CloudClusterNode : IAsyncDisposable
         SetRoleQuiet(CloudClusterRole.Follower);
         _leaderCts?.Cancel();
         _leaderCts = null;
-        _commit?.Fail(new NotLeaderException(NodeId + " stepped down (" + reason + ")", null));
+        _commit?.Fail(new NotLeaderException(NodeId + " stepped down (" + reason + ")", null, writeMayHaveBeenApplied: true));
         _commit = null;
         string? version = _heldVersion;
         _heldVersion = null;
@@ -686,7 +702,14 @@ public sealed class CloudClusterNode : IAsyncDisposable
         }
         if (release && version is not null) await _lease.ReleaseAsync(_held.Term, version, ct).ConfigureAwait(false);
         Volatile.Write(ref _leaderId, null);
-        await OpenReplicaLockedAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await OpenReplicaLockedAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is RocksDbException or IOException or ObjectStoreException)
+        {
+            LastError = e; // the refresh loop opens it later
+        }
         RaiseRoleChanged(CloudClusterRole.Follower);
     }
 
@@ -856,7 +879,14 @@ public sealed class CloudClusterNode : IAsyncDisposable
                     WalFiles.DeleteAll(_dir);
                     _walTerm = request.Term;
                     SaveState();
-                    await OpenReplicaCoreAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await OpenReplicaCoreAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception e) when (e is RocksDbException or IOException or ObjectStoreException)
+                    {
+                        LastError = e; // the refresh loop opens it later
+                    }
                 }
                 finally
                 {
@@ -973,7 +1003,7 @@ public sealed class CloudClusterNode : IAsyncDisposable
     {
         await _stop.CancelAsync().ConfigureAwait(false);
         _leaderCts?.Cancel();
-        _commit?.Fail(new NotLeaderException(NodeId + " crashed", null));
+        _commit?.Fail(new NotLeaderException(NodeId + " crashed", null, writeMayHaveBeenApplied: true));
         SetRoleQuiet(CloudClusterRole.Stopped);
         if (_loop is not null)
         {

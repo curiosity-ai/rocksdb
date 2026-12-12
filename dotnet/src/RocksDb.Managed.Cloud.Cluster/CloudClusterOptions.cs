@@ -24,6 +24,12 @@ public sealed class CloudClusterOptions
     /// <summary>Database options (the cluster sets the file system and checks the WAL settings it depends on).</summary>
     public DbOptions DbOptions { get; init; } = new() { CreateIfMissing = true };
 
+    /// <summary>
+    /// Column families the leader opens the database with (all existing ones must be listed); null opens every existing
+    /// column family with default options. Followers open every column family with default options.
+    /// </summary>
+    public IReadOnlyList<ColumnFamilyDescriptor>? ColumnFamilies { get; init; }
+
     /// <summary>Lease duration: a leader that cannot renew its lease for about this long steps down, and followers take over
     /// after observing no renewal for 1.5 times this long. Default 10 s.</summary>
     public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromSeconds(10);

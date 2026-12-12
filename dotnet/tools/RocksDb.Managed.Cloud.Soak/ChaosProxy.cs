@@ -1,0 +1,191 @@
+using System.Net;
+using System.Net.Sockets;
+
+namespace RocksDb.Managed.Cloud.Soak;
+
+/// <summary>
+/// A TCP proxy that injects network faults between a client and its upstream: added latency per chunk, connection
+/// resets on the way up (the request never arrives) or on the way down (the server applied the request but the client
+/// never hears so: an indeterminate outcome), blackholes (connections accepted, nothing forwarded: the client times
+/// out) and refused connections. Settings can change at any time and apply to new chunks on existing connections.
+/// </summary>
+internal sealed class ChaosProxy : IAsyncDisposable
+{
+    private readonly TcpListener _listener;
+    private readonly IPEndPoint _upstream;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly HashSet<(Socket, Socket)> _active = new();
+    private readonly Lock _lock = new();
+    private readonly Task _accept;
+
+    public ChaosProxy(string name, IPEndPoint upstream, int listenPort)
+    {
+        Name = name;
+        _upstream = upstream;
+        _listener = new TcpListener(IPAddress.Loopback, listenPort);
+        _listener.Start(256);
+        _accept = Task.Run(AcceptLoopAsync);
+    }
+
+    public string Name { get; }
+
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+    /// <summary>Added delay per forwarded chunk, plus up to <see cref="JitterMs"/>.</summary>
+    public volatile int LatencyMs;
+    public volatile int JitterMs;
+
+    /// <summary>Probability (0..1) that a client-to-upstream chunk resets the connection instead of being forwarded.</summary>
+    public double ResetUpProbability;
+
+    /// <summary>Probability (0..1) that an upstream-to-client chunk resets the connection (after the upstream acted).</summary>
+    public double ResetDownProbability;
+
+    /// <summary>Accept connections but forward nothing (clients hang until their timeouts).</summary>
+    public volatile bool Blackhole;
+
+    /// <summary>Refuse new connections (closed at once).</summary>
+    public volatile bool Refuse;
+
+    public long Connections, ResetsInjected;
+
+    public void Clear()
+    {
+        LatencyMs = 0;
+        JitterMs = 0;
+        Volatile.Write(ref ResetUpProbability, 0);
+        Volatile.Write(ref ResetDownProbability, 0);
+        Blackhole = false;
+        Refuse = false;
+    }
+
+    /// <summary>Cuts every open connection (RST).</summary>
+    public void ResetAll()
+    {
+        (Socket, Socket)[] all;
+        lock (_lock) all = [.. _active];
+        foreach ((Socket a, Socket b) in all)
+        {
+            Abort(a);
+            Abort(b);
+        }
+    }
+
+    private static void Abort(Socket s)
+    {
+        try
+        {
+            s.LingerState = new LingerOption(true, 0);
+            s.Close();
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            Socket client;
+            try
+            {
+                client = await _listener.AcceptSocketAsync(_stop.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (_stop.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (SocketException)
+            {
+                continue;
+            }
+            Interlocked.Increment(ref Connections);
+            if (Refuse)
+            {
+                Abort(client);
+                continue;
+            }
+            _ = Task.Run(() => ServeAsync(client));
+        }
+    }
+
+    private async Task ServeAsync(Socket client)
+    {
+        var upstream = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        client.NoDelay = true;
+        try
+        {
+            await upstream.ConnectAsync(_upstream, _stop.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            Abort(client);
+            upstream.Dispose();
+            return;
+        }
+        (Socket, Socket) pair = (client, upstream);
+        lock (_lock) _active.Add(pair);
+        try
+        {
+            Task up = PumpAsync(client, upstream, toUpstream: true);
+            Task down = PumpAsync(upstream, client, toUpstream: false);
+            await Task.WhenAny(up, down).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock) _active.Remove(pair);
+            Abort(client);
+            Abort(upstream);
+        }
+    }
+
+    private async Task PumpAsync(Socket from, Socket to, bool toUpstream)
+    {
+        byte[] buffer = new byte[64 * 1024];
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                int n = await from.ReceiveAsync(buffer, SocketFlags.None, _stop.Token).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    to.Shutdown(SocketShutdown.Send);
+                    return;
+                }
+                while (Blackhole && !_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false);
+                double p = Volatile.Read(ref toUpstream ? ref ResetUpProbability : ref ResetDownProbability);
+                if (p > 0 && Random.Shared.NextDouble() < p)
+                {
+                    Interlocked.Increment(ref ResetsInjected);
+                    Abort(from);
+                    Abort(to);
+                    return;
+                }
+                int latency = LatencyMs;
+                int jitter = JitterMs;
+                if (latency > 0 || jitter > 0) await Task.Delay(latency + (jitter > 0 ? Random.Shared.Next(jitter) : 0), _stop.Token).ConfigureAwait(false);
+                int sent = 0;
+                while (sent < n) sent += await to.SendAsync(buffer.AsMemory(sent, n - sent), SocketFlags.None, _stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception)
+        {
+            // connection gone
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync().ConfigureAwait(false);
+        _listener.Stop();
+        ResetAll();
+        try
+        {
+            await _accept.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+    }
+}
