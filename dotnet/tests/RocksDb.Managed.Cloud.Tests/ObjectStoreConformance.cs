@@ -11,6 +11,17 @@ public abstract class ObjectStoreConformance
 {
     protected abstract IObjectStore? CreateStore();
 
+    /// <summary>
+    /// Null when the store enforces write preconditions; otherwise why it does not (an emulator gap), and the
+    /// precondition checks report Inconclusive.
+    /// </summary>
+    protected virtual string? PreconditionsNotEnforcedReason => null;
+
+    private void RequirePreconditions()
+    {
+        if (PreconditionsNotEnforcedReason is { } why) Assert.Inconclusive(why);
+    }
+
     /// <summary>Size of the "large" file transfer test; providers use their multipart path above their threshold.</summary>
     protected virtual int LargeFileSize => 3 << 20;
 
@@ -57,6 +68,7 @@ public abstract class ObjectStoreConformance
     public async Task ConditionalWrites()
     {
         IObjectStore s = Store();
+        RequirePreconditions();
         string p = T.UniquePrefix("cond");
         string v1 = await s.PutAsync(p + "x", "one"u8.ToArray(), WriteCondition.IfNotExists, CancellationToken.None);
         ObjectStoreException e = await Assert.ThrowsExactlyAsync<ObjectStoreException>(async () =>
@@ -80,6 +92,7 @@ public abstract class ObjectStoreConformance
     public async Task CompareAndSwapHasOneWinner()
     {
         IObjectStore s = Store();
+        RequirePreconditions();
         string p = T.UniquePrefix("cas");
         string v = await s.PutAsync(p + "root", "0"u8.ToArray(), WriteCondition.None, CancellationToken.None);
         var tasks = new Task<bool>[8];
