@@ -25,6 +25,7 @@ internal enum CloudFileKind
 /// {prefix}IDENTITY               the database id
 /// {prefix}e000007/CURRENT        CURRENT written by the writer of epoch 7
 /// {prefix}e000007/000123.sst     file 123, created by epoch 7 (also MANIFEST-*, OPTIONS-*, *.blob)
+/// {prefix}cluster/               reserved for RocksDb.Managed.Cloud.Cluster (the leader lease)
 /// </code>
 /// Local file names are unchanged, so the local directory is always a regular RocksDB directory.
 /// </summary>
@@ -51,6 +52,9 @@ internal static class CloudFileNames
         prefix + "e" + epoch.ToString("D6", CultureInfo.InvariantCulture) + "/";
 
     public static string CloudManifestKey(string prefix) => prefix + CloudManifestName;
+
+    /// <summary>Objects of the cluster layer (lease); never part of the database's files.</summary>
+    public static string ClusterPrefix(string prefix) => prefix + "cluster/";
 
     public static string IdentityKey(string prefix) => prefix + IdentityName;
 

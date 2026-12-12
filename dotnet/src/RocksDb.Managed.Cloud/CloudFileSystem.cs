@@ -177,6 +177,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             // A new cloud database. Refuse a prefix that holds objects (an interrupted migration or someone else's data).
             await foreach (ObjectMetadata o in _store.ListAsync(_prefix, ct).ConfigureAwait(false))
             {
+                if (o.Key.StartsWith(CloudFileNames.ClusterPrefix(_prefix), StringComparison.Ordinal)) continue;
                 throw new RocksDbException(StatusCode.InvalidArgument,
                     "the cloud prefix " + Describe("") + " is not empty but holds no CLOUDMANIFEST (first object: " + o.Key +
                     "); an interrupted migration can be retried, other data must be removed first");
