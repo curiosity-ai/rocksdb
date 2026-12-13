@@ -70,4 +70,20 @@ verification passed.
 
 ## Results
 
-See "Results (2026-12-12)" below, filled in from the runs' `report.json`.
+### First 4 h run (2026-12-12): failed, fixed
+
+The three providers ran at the same time on one 4-core, 16 GiB machine. No run lost or corrupted data: no check found an
+acknowledged write missing or a malformed value. All three failed to finish, though, and each failure was a real bug:
+
+| Run | What happened | Cause | Fix |
+|---|---|---|---|
+| S3 | After 59 min, two nodes failed to start, again and again, until the end (the third could not win an election alone) | The accept loops of two of the soak's own store proxies had died, leaving their ports listening with full backlogs | Accept loops (proxy and `TcpClusterServer`) survive any accept error; progress lines report accept errors |
+| GCS | After 16 min, every node failed to open the cloud database | fake-gcs-server committed a 0-byte `CLOUDMANIFEST` when a reset cut a resumable upload; the database then stood on a broken object | Every write's stored size is checked and a truncated copy is rewritten by compare-and-swap; GCS puts are single-request uploads with a CRC32C; an unreadable lease waits out its timeout |
+| Azure | The orchestrator died with `Out of memory.` after 3 h 23 min (4.65 M acknowledged writes, 196 leader changes, no violation) | The machine ran short of memory: three soaks plus the emulators, with no swap. Live heaps measured afterwards were small: orchestrator ~15 MiB, nodes 20-50 MiB | Node processes run with a 512 MiB GC heap limit (a leak now fails in a node's log); progress lines show each process's memory |
+
+A side effect of the GCS fix: fake-gcs-server enforces preconditions on single-request uploads, so the GCS
+conditional-write conformance tests now run on the emulator instead of being skipped.
+
+### Second 4 h run
+
+Pending.
