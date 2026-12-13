@@ -14,6 +14,7 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="ZLogger" />
     <ProjectReference Include="..\..\src\RocksDb.Managed\RocksDb.Managed.csproj" />
     <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
     <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.S3\RocksDb.Managed.Cloud.S3.csproj" />

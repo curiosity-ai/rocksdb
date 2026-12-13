@@ -34,8 +34,7 @@ internal sealed class Orchestrator
     private readonly KeyModel[] _model = new KeyModel[Writers * KeysPerWriter];
     private readonly long[] _issued = new long[Writers];
     private Process? _emulator;
-    private readonly StreamWriter _log;
-    private readonly Lock _logLock = new();
+    private readonly SoakLog _log;
     private readonly CancellationTokenSource _stopWorkload = new();
     private volatile bool _finalPhase;
 
@@ -52,8 +51,10 @@ internal sealed class Orchestrator
     {
         public Process? Process;
         public string[] Args = [];
-        public string LogPath = "";
-        public StreamWriter? Log;
+        public string OutPath = "";
+        public FileStream? Out;
+        public readonly Lock OutLock = new();
+        public Task[] Pumps = [];
     }
 
     /// <summary>Per key: every value it may hold now (null = absent). One writer owns each key, so updates are ordered.</summary>
@@ -74,7 +75,7 @@ internal sealed class Orchestrator
         _prefix = "soak-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + "/";
         if (Directory.Exists(_out)) Directory.Delete(_out, recursive: true);
         Directory.CreateDirectory(_out);
-        _log = new StreamWriter(Path.Combine(_out, "soak.log")) { AutoFlush = true };
+        _log = new SoakLog(Path.Combine(_out, "soak.log"), _provider);
         for (int i = 0; i < _model.Length; i++) _model[i] = new KeyModel();
     }
 
@@ -86,15 +87,7 @@ internal sealed class Orchestrator
         _ => TimeSpan.FromSeconds(double.Parse(s, CultureInfo.InvariantCulture)),
     };
 
-    private void Log(string message)
-    {
-        string line = DateTime.UtcNow.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture) + " " + message;
-        lock (_logLock)
-        {
-            _log.WriteLine(line);
-            Console.WriteLine("[" + _provider + "] " + line);
-        }
-    }
+    private void Log(string message) => _log.Write(message);
 
     private void Event(string kind, string detail)
     {
@@ -137,11 +130,10 @@ internal sealed class Orchestrator
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
         _emulator = Process.Start(psi)!;
-        var emuLog = new StreamWriter(Path.Combine(_out, "emulator.log")) { AutoFlush = true };
-        _emulator.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (emuLog) emuLog.WriteLine(e.Data); };
-        _emulator.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (emuLog) emuLog.WriteLine(e.Data); };
-        _emulator.BeginOutputReadLine();
-        _emulator.BeginErrorReadLine();
+        FileStream emuLog = OpenOutput(Path.Combine(_out, "emulator.log"));
+        var emuLock = new Lock();
+        _ = OutputPump.CopyAsync(_emulator.StandardOutput.BaseStream, emuLog, emuLock, Log, "the emulator (stdout)");
+        _ = OutputPump.CopyAsync(_emulator.StandardError.BaseStream, emuLog, emuLock, Log, "the emulator (stderr)");
         var sw = Stopwatch.StartNew();
         while (true)
         {
@@ -186,8 +178,8 @@ internal sealed class Orchestrator
         if (!self.EndsWith("RocksDb.Managed.Cloud.Soak", StringComparison.Ordinal)) args.Add(dll); // running under "dotnet"
         args.AddRange(["node", "--id", _ids[i], "--members", string.Join(',', _ids), "--listen", NodePort(i).ToString(CultureInfo.InvariantCulture),
             "--peers", string.Join(',', peers), "--provider", _provider, "--store-port", StoreProxyPort(i).ToString(CultureInfo.InvariantCulture),
-            "--dir", Path.Combine(_out, "nodes", _ids[i]), "--prefix", _prefix, "--lease-ms", _leaseMs.ToString(CultureInfo.InvariantCulture)]);
-        _nodes[i] = new NodeProc { Args = [.. args], LogPath = Path.Combine(_out, "node-" + _ids[i] + ".log") };
+            "--dir", Path.Combine(_out, "nodes", _ids[i]), "--log", Path.Combine(_out, "node-" + _ids[i] + ".log"), "--prefix", _prefix, "--lease-ms", _leaseMs.ToString(CultureInfo.InvariantCulture)]);
+        _nodes[i] = new NodeProc { Args = [.. args], OutPath = Path.Combine(_out, "node-" + _ids[i] + ".out") };
     }
 
     private void StartNode(int i)
@@ -196,44 +188,28 @@ internal sealed class Orchestrator
         if (n.Process is { HasExited: false }) return;
         if (n.Process is not null)
         {
-            n.Process.WaitForExit(); // drains the redirected output into the old log writer
+            n.Process.WaitForExit();
+            Task.WaitAll(n.Pumps); // the old process's last output is in the file
             n.Process.Dispose();
             n.Process = null;
         }
-        if (n.Log is not null)
-        {
-            lock (n.Log) n.Log.Dispose();
-        }
+        n.Out ??= OpenOutput(n.OutPath);
         var psi = new ProcessStartInfo(Environment.ProcessPath!, n.Args) { RedirectStandardOutput = true, RedirectStandardError = true };
         // A hard heap limit makes a leak fail loudly in the node's log (and keeps three concurrent soaks inside the machine).
         psi.Environment["DOTNET_GCHeapHardLimit"] = "0x20000000"; // 512 MiB
         psi.Environment["DOTNET_GCConserveMemory"] = "5";
         Process p = Process.Start(psi)!;
-        var w = new StreamWriter(n.LogPath, append: true) { AutoFlush = true };
-        n.Log = w;
-        p.OutputDataReceived += (_, e) => WriteLogLine(w, e.Data, "");
-        p.ErrorDataReceived += (_, e) => WriteLogLine(w, e.Data, "ERR ");
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
+        string tag = "node " + _ids[i];
+        n.Pumps =
+        [
+            OutputPump.CopyAsync(p.StandardOutput.BaseStream, n.Out, n.OutLock, Log, tag + " (stdout)"),
+            OutputPump.CopyAsync(p.StandardError.BaseStream, n.Out, n.OutLock, Log, tag + " (stderr)"),
+        ];
         n.Process = p;
     }
 
-    private static void WriteLogLine(StreamWriter w, string? line, string prefix)
-    {
-        if (line is null) return;
-        lock (w)
-        {
-            try
-            {
-                w.Write(prefix);
-                w.WriteLine(line);
-            }
-            catch (ObjectDisposedException)
-            {
-                // a late line after the node was restarted
-            }
-        }
-    }
+    /// <summary>An append-only file written straight through (no user-space buffer), so a crash loses nothing.</summary>
+    private static FileStream OpenOutput(string path) => new(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, bufferSize: 0);
 
     private void KillNode(int i)
     {
@@ -752,6 +728,7 @@ internal sealed class Orchestrator
         catch (Exception)
         {
         }
+        _log.Dispose();
         return ok && Interlocked.Read(ref _violations) == 0 ? 0 : 1;
     }
 

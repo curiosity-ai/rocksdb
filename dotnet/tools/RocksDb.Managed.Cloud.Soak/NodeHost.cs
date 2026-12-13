@@ -17,9 +17,13 @@ internal static class Msg
 /// stopped with SIGTERM (graceful: releases the lease).</summary>
 internal static class NodeHost
 {
+    private static SoakLog? s_log;
+
     public static async Task<int> RunAsync(Dictionary<string, string> a)
     {
         string id = a["id"];
+        using var log = new SoakLog(a["log"], consoleTag: null);
+        s_log = log;
         string[] members = a["members"].Split(',');
         var peers = new Dictionary<string, string>();
         foreach (string p in a["peers"].Split(',', StringSplitOptions.RemoveEmptyEntries))
@@ -80,8 +84,7 @@ internal static class NodeHost
         return 0;
     }
 
-    private static void Log(string id, string message) =>
-        Console.WriteLine(DateTime.UtcNow.ToString("HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + " " + id + " " + message);
+    private static void Log(string id, string message) => s_log?.Write(id + " " + message);
 
     private static async ValueTask<byte[]> HandleAsync(CloudClusterNode? node, byte type, byte[] payload, CancellationToken ct)
     {

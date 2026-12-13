@@ -65,7 +65,10 @@ DOTNET_ROOT=~/.dotnet $B run --provider gcs   --duration 4h --base-port 22000 --
 
 Options: `--seed n` (fault schedule and workload), `--lease-ms` (default 3000). Each run starts its own emulator on the
 base port and uses the next ~30 ports. Output: `soak.log` (events, PROGRESS lines every minute, violations),
-`node-*.log`, `emulator.log`, `report.json`. The exit code is 0 only when there were no violations and the final
+`node-*.log` (each node's own log), `node-*.out` (anything a node prints to stdout/stderr, such as a runtime crash
+message), `emulator.log`, `report.json`. The orchestrator and nodes log through ZLogger with a bounded queue, and child
+output is copied as raw bytes in fixed-size chunks, so the soak's own logging cannot grow its memory; an emulator or
+node line longer than 1 MiB is reported in `soak.log`. The exit code is 0 only when there were no violations and the final
 verification passed.
 
 ## Results
