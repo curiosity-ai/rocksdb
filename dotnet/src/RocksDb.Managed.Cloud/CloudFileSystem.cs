@@ -43,6 +43,12 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
     private readonly Dictionary<string, long> _uploadedMetadataSize = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task>> _downloads = new(StringComparer.Ordinal);
     private readonly HashSet<Task> _pendingDeletes = new();
+    // Waiting deletes (object key -> OpenClock timestamp the file counts as obsolete since; earlier than the schedule time
+    // for a delete inherited from the previous writer). Persisted as PENDING-DELETES of this epoch for the next writer.
+    private readonly Dictionary<string, long> _pendingDeleteSince = new(StringComparer.Ordinal);
+    private Dictionary<string, long>? _inheritedDeleteSince;
+    private bool _pendingDeletesDirty;
+    private Task? _pendingDeletesWriter;
     private readonly SemaphoreSlim _uploadSlots;
     private readonly SemaphoreSlim _metadataGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
@@ -235,6 +241,8 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             else
             {
                 await CheckIdentityAsync(ct).ConfigureAwait(false);
+                // Before the base MANIFEST: every file the record names was then already obsolete in the base's state.
+                _inheritedDeleteSince = await ReadPendingDeletesAsync(cur.Value.Epoch, clock, ct).ConfigureAwait(false);
                 long installed = await InstallCurrentAsync(cur.Value, appendOnly: false, ct).ConfigureAwait(false);
                 RemoveStaleLocalManifests(cur.Value.ManifestName);
                 RecoveredVersionState state = ManifestReader.RecoverFromDirectory(_local, _dbDir, null, out _);
@@ -798,10 +806,29 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
     private void ScheduleCloudDelete(string key)
     {
         if (_mode != CloudOpenMode.Writer) return;
+        TimeProvider clock = _options.OpenClock;
         lock (_lock)
         {
             if (_disposed != 0) return;
-            Task t = DeleteLaterAsync(key, _options.FileDeletionDelay, _disposeCts.Token);
+            long now = clock.GetTimestamp();
+            long since = now;
+            TimeSpan delay = _options.FileDeletionDelay;
+            if (delay > TimeSpan.Zero && _inheritedDeleteSince is not null && _inheritedDeleteSince.TryGetValue(key, out long inherited))
+            {
+                // The previous writer had this delete waiting already: count the time it waited there.
+                since = inherited;
+                TimeSpan waited = clock.GetElapsedTime(inherited, now);
+                delay = waited >= delay ? TimeSpan.Zero : delay - waited;
+                Statistics.AddResumedDelete();
+            }
+            if (_options.FileDeletionDelay > TimeSpan.Zero)
+            {
+                if (_pendingDeleteSince.ContainsKey(key)) return;
+                _pendingDeleteSince[key] = since;
+                _pendingDeletesDirty = true;
+                _pendingDeletesWriter ??= PersistPendingDeletesLoopAsync();
+            }
+            Task t = DeleteLaterAsync(key, delay, _disposeCts.Token);
             if (!t.IsCompleted)
             {
                 _pendingDeletes.Add(t);
@@ -824,16 +851,95 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             await VerifyNotFencedAsync(force: delay > TimeSpan.Zero, ct).ConfigureAwait(false);
             await _store.DeleteAsync(key, ct).ConfigureAwait(false);
             Statistics.AddDelete();
+            ForgetPendingDelete(key);
         }
         catch (OperationCanceledException)
         {
-            // Closed before the delay ran out: the next writer finds the file obsolete and deletes it again.
+            // Closed before the delay ran out: the next writer finds the file obsolete and deletes it again, counting the
+            // time it waited here from this epoch's PENDING-DELETES.
         }
         catch (Exception)
         {
+            // Fenced (the next writer decides) or the store failed (the next writer's open finds the file again).
             Statistics.AddFailedDelete();
+            ForgetPendingDelete(key);
         }
     }
+
+    private void ForgetPendingDelete(string key)
+    {
+        lock (_lock)
+        {
+            if (_pendingDeleteSince.Remove(key)) _pendingDeletesDirty = true;
+        }
+    }
+
+    /// <summary>
+    /// Reads the PENDING-DELETES record of <paramref name="epoch"/>: object key -> the <see cref="CloudStorageOptions.OpenClock"/>
+    /// timestamp the delete has been waiting since. Ages are local elapsed times, so no clock is compared across machines:
+    /// a delete the record says waited N ms has waited at least N ms when the record is read.
+    /// </summary>
+    private async ValueTask<Dictionary<string, long>?> ReadPendingDeletesAsync(ulong epoch, TimeProvider clock, CancellationToken ct)
+    {
+        if (_options.FileDeletionDelay <= TimeSpan.Zero) return null;
+        (byte[] Data, string Version)? record = await _store.GetAsync(CloudFileNames.PendingDeletesKey(_prefix, epoch), ct).ConfigureAwait(false);
+        if (record is null) return null;
+        long readAt = clock.GetTimestamp();
+        return PendingDeletesRecord.Decode(record.Value.Data, readAt, clock.TimestampFrequency);
+    }
+
+    /// <summary>
+    /// Keeps this epoch's PENDING-DELETES up to date while deletes wait, so that a writer killed before its
+    /// <see cref="CloudStorageOptions.FileDeletionDelay"/> ran out does not restart the wait for the next one. Without it,
+    /// writers that each live shorter than the delay would never delete anything.
+    /// </summary>
+    private async Task PersistPendingDeletesLoopAsync()
+    {
+        TimeSpan period = _options.FileDeletionDelay / 10;
+        if (period < PendingDeletesMinPeriod) period = PendingDeletesMinPeriod;
+        if (period > PendingDeletesMaxPeriod) period = PendingDeletesMaxPeriod;
+        CancellationToken ct = _disposeCts.Token;
+        await Task.Yield();
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(period, ct).ConfigureAwait(false);
+                await WritePendingDeletesAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // The store is unreachable: try again next period (the record stays dirty).
+            }
+        }
+    }
+
+    private async ValueTask WritePendingDeletesAsync(CancellationToken ct)
+    {
+        byte[] data;
+        lock (_lock)
+        {
+            if (!_pendingDeletesDirty) return;
+            _pendingDeletesDirty = false;
+            data = PendingDeletesRecord.Encode(_pendingDeleteSince, _options.OpenClock);
+        }
+        try
+        {
+            await _store.PutAsync(CloudFileNames.PendingDeletesKey(_prefix, _epoch), data, WriteCondition.None, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_lock) _pendingDeletesDirty = true;
+            throw;
+        }
+    }
+
+    private static readonly TimeSpan PendingDeletesMinPeriod = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan PendingDeletesMaxPeriod = TimeSpan.FromSeconds(30);
 
     // ---- local cache -------------------------------------------------------------------------------------------------
 
@@ -1160,7 +1266,19 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         {
             // recorded per file
         }
-        if (_options.FileDeletionDelay > TimeSpan.Zero) await _disposeCts.CancelAsync().ConfigureAwait(false);
+        if (_options.FileDeletionDelay > TimeSpan.Zero)
+        {
+            // Hand the waiting deletes, with the time they waited, to the next writer.
+            try
+            {
+                await WritePendingDeletesAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // the next writer finds those files obsolete again and waits the whole delay
+            }
+            await _disposeCts.CancelAsync().ConfigureAwait(false);
+        }
         Task[] deletes;
         lock (_lock)
         {
@@ -1169,6 +1287,9 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         }
         await Task.WhenAll(deletes).ConfigureAwait(false);
         if (!_disposeCts.IsCancellationRequested) await _disposeCts.CancelAsync().ConfigureAwait(false);
+        Task? writer;
+        lock (_lock) writer = _pendingDeletesWriter;
+        if (writer is not null) await writer.ConfigureAwait(false);
     }
 }
 
@@ -1176,7 +1297,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
 public sealed class CloudFileSystemStatistics
 {
     private long _uploads, _uploadBytes, _uploadTicks, _metaUploads, _metaUploadBytes, _downloads, _downloadBytes, _metaDownloadBytes;
-    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens, _writerOpenRestarts;
+    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens, _writerOpenRestarts, _resumedDeletes;
 
     /// <summary>SST/blob/OPTIONS files uploaded.</summary>
     public long FilesUploaded => Interlocked.Read(ref _uploads);
@@ -1213,6 +1334,11 @@ public sealed class CloudFileSystemStatistics
     /// <see cref="CloudStorageOptions.FileDeletionDelay"/> before the new epoch could be committed.
     /// </summary>
     public long WriterOpenRestarts => Interlocked.Read(ref _writerOpenRestarts);
+    /// <summary>
+    /// Deletes this writer took over from the previous writer's PENDING-DELETES, counting the time they had already waited
+    /// towards <see cref="CloudStorageOptions.FileDeletionDelay"/>.
+    /// </summary>
+    public long ResumedDeletes => Interlocked.Read(ref _resumedDeletes);
 
     internal void AddUpload(long bytes, TimeSpan t)
     {
@@ -1249,4 +1375,5 @@ public sealed class CloudFileSystemStatistics
     internal void AddEviction() => Interlocked.Increment(ref _evictions);
     internal void AddRemoteOpen() => Interlocked.Increment(ref _remoteOpens);
     internal void AddWriterOpenRestart() => Interlocked.Increment(ref _writerOpenRestarts);
+    internal void AddResumedDelete() => Interlocked.Increment(ref _resumedDeletes);
 }

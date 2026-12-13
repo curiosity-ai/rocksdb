@@ -128,6 +128,13 @@ with `TimedOut` without committing anything. The bound applies when `FileDeletio
 (`MinDeletionDelayForOpenDeadline`). With a shorter or zero delay a writer open that takes longer than the delay
 gives no such guarantee, so use a delay of at least 30 s whenever a previous writer may still be running.
 
+Waiting deletes survive a writer that dies. The writer keeps the list of its waiting deletes, each with how long it has
+waited, in `eNNNNNN/PENDING-DELETES` (rewritten at most every `FileDeletionDelay / 10`, between 1 s and 30 s, and on close).
+The next writer reads its base epoch's list before the base MANIFEST and, for each file its own open finds obsolete,
+waits only for the rest of the delay (`Statistics.ResumedDeletes`). Ages are elapsed times measured by each process, so
+no clocks are compared between machines. Without this, writers that each lived shorter than the delay (a crash-looping
+cluster) would never delete anything, and every open would list an ever larger store.
+
 ## Migration (both directions)
 
 ```csharp

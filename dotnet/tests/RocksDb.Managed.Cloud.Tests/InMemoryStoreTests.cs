@@ -365,6 +365,121 @@ public sealed class CloudFileSystemTests
         Assert.IsTrue(won.Count >= 1);
         foreach (TempDir d in dirs) d.Dispose();
     }
+
+    [TestMethod]
+    public async Task TheNextWriterCountsTheTimeDeletesAlreadyWaited()
+    {
+        // Writer A compacts (obsolete SSTs wait for the delay) and closes after its clock says they waited longer than the
+        // delay. Writer B must not start the wait over: it deletes them at once, keeping exactly the live tables.
+        var store = new InMemoryObjectStore();
+        TimeSpan delay = TimeSpan.FromMinutes(5);
+        var clockA = new ManualClock();
+        using var a = new TempDir("resume-a");
+        await using (CloudDatabase writerA = await CloudDatabase.OpenAsync(a.Path,
+            new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay, OpenClock = clockA }, T.Options(), CancellationToken.None))
+        {
+            await FlushRoundsAndCompactAsync(writerA.Database);
+            Assert.IsTrue(await CountSstAsync(store) > writerA.Database.GetLiveFilesMetadata().Count, "the compacted inputs wait for the delay");
+            clockA.Advance(delay + TimeSpan.FromSeconds(1));
+        }
+        string record = Encoding.UTF8.GetString((await store.GetAsync("db/e000001/" + CloudFileNames.PendingDeletesName, CancellationToken.None))!.Value.Data);
+        StringAssert.StartsWith(record, "v1\n");
+        StringAssert.Contains(record, ".sst");
+
+        using var b = new TempDir("resume-b");
+        await using CloudDatabase writerB = await CloudDatabase.OpenAsync(b.Path,
+            new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay, OpenClock = new ManualClock() }, T.Options(), CancellationToken.None);
+        T.AssertRange(writerB.Database, 0, 400, round: 3);
+        Assert.IsTrue(writerB.FileSystem.Statistics.ResumedDeletes > 0);
+        int live = writerB.Database.GetLiveFilesMetadata().Count;
+        for (int i = 0; i < 200 && await CountSstAsync(store) != live; i++) await Task.Delay(25);
+        Assert.AreEqual(live, await CountSstAsync(store), "only the live tables remain");
+        T.AssertRange(writerB.Database, 0, 400, round: 3);
+    }
+
+    [TestMethod]
+    public async Task ResumedDeletesStillWaitForTheRestOfTheDelay()
+    {
+        // A closes right after compacting: B takes the deletes over but they have the whole delay still to wait. Meanwhile
+        // B's own record carries them, so a third writer (crash of B) would count B's wait too.
+        var store = new InMemoryObjectStore();
+        TimeSpan delay = TimeSpan.FromMinutes(5);
+        using var a = new TempDir("resume-wait-a");
+        await using (CloudDatabase writerA = await CloudDatabase.OpenAsync(a.Path,
+            new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay, OpenClock = new ManualClock() }, T.Options(), CancellationToken.None))
+        {
+            await FlushRoundsAndCompactAsync(writerA.Database);
+        }
+        int before = await CountSstAsync(store);
+        var clockB = new ManualClock();
+        using var b = new TempDir("resume-wait-b");
+        await using (CloudDatabase writerB = await CloudDatabase.OpenAsync(b.Path,
+            new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay, OpenClock = clockB }, T.Options(), CancellationToken.None))
+        {
+            long resumed = writerB.FileSystem.Statistics.ResumedDeletes;
+            Assert.IsTrue(resumed > 0);
+            await Task.Delay(200);
+            Assert.AreEqual(before, await CountSstAsync(store), "nothing is deleted before the delay ran out");
+            clockB.Advance(TimeSpan.FromMinutes(3));
+        }
+        string record = Encoding.UTF8.GetString((await store.GetAsync("db/e000002/" + CloudFileNames.PendingDeletesName, CancellationToken.None))!.Value.Data);
+        Dictionary<string, long> ages = PendingDeletesRecord.Decode(Encoding.UTF8.GetBytes(record), readAt: 0, frequency: 1000)!;
+        Assert.IsTrue(ages.Count > 0);
+        foreach (long since in ages.Values) Assert.IsTrue(-since >= (long)TimeSpan.FromMinutes(3).TotalMilliseconds, "B's record counts A's and B's wait");
+    }
+
+    [TestMethod]
+    public async Task AWriterKeepsItsPendingDeletesRecordedWhileItRuns()
+    {
+        // Without a graceful close (a killed writer), the record written while it ran is what the next writer gets.
+        var store = new InMemoryObjectStore();
+        using var a = new TempDir("resume-live");
+        await using CloudDatabase writerA = await CloudDatabase.OpenAsync(a.Path,
+            new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = TimeSpan.FromSeconds(30) }, T.Options(), CancellationToken.None);
+        await FlushRoundsAndCompactAsync(writerA.Database);
+        string key = "db/e000001/" + CloudFileNames.PendingDeletesName;
+        (byte[] Data, string Version)? record = null;
+        for (int i = 0; i < 200 && (record is null || !Encoding.UTF8.GetString(record.Value.Data).Contains(".sst", StringComparison.Ordinal)); i++)
+        {
+            await Task.Delay(50);
+            record = await store.GetAsync(key, CancellationToken.None);
+        }
+        Assert.IsNotNull(record);
+        StringAssert.Contains(Encoding.UTF8.GetString(record.Value.Data), ".sst");
+    }
+
+    [TestMethod]
+    public void PendingDeletesRecordRoundTripsAndSkipsWhatItCannotRead()
+    {
+        var clock = new ManualClock();
+        var since = new Dictionary<string, long>(StringComparer.Ordinal) { ["db/e000003/000012.sst"] = clock.GetTimestamp() };
+        clock.Advance(TimeSpan.FromSeconds(42));
+        byte[] data = PendingDeletesRecord.Encode(since, clock);
+        Assert.AreEqual("v1\n42000 db/e000003/000012.sst\n", Encoding.UTF8.GetString(data));
+        Dictionary<string, long> back = PendingDeletesRecord.Decode(data, readAt: 100_000, frequency: 1000)!;
+        Assert.AreEqual(58_000L, back["db/e000003/000012.sst"]);
+        Assert.IsNull(PendingDeletesRecord.Decode("v9\n1 x\n"u8, 0, 1000));
+        Dictionary<string, long> partial = PendingDeletesRecord.Decode("v1\nbad\n-5 y\n7 z\n"u8, 10, 1000)!;
+        Assert.AreEqual(1, partial.Count);
+        Assert.AreEqual(3L, partial["z"]);
+    }
+
+    private static async Task FlushRoundsAndCompactAsync(RocksDatabase db)
+    {
+        for (int round = 0; round < 4; round++)
+        {
+            T.Fill(db, 0, 400, round); // overlapping rounds: the compaction rewrites them instead of moving files
+            await db.FlushAsync();
+        }
+        await db.CompactRangeAsync();
+    }
+
+    private static async Task<int> CountSstAsync(IObjectStore store)
+    {
+        int n = 0;
+        foreach (string k in await T.KeysAsync(store, "db/")) if (k.EndsWith(".sst", StringComparison.Ordinal)) n++;
+        return n;
+    }
 }
 
 /// <summary>A <see cref="TimeProvider"/> that only moves when told to.</summary>

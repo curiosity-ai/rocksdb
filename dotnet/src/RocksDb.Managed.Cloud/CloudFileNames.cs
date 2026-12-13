@@ -25,6 +25,7 @@ internal enum CloudFileKind
 /// {prefix}IDENTITY               the database id
 /// {prefix}e000007/CURRENT        CURRENT written by the writer of epoch 7
 /// {prefix}e000007/000123.sst     file 123, created by epoch 7 (also MANIFEST-*, OPTIONS-*, *.blob)
+/// {prefix}e000007/PENDING-DELETES the deletes epoch 7's writer still has waiting, with their ages (for the next writer)
 /// {prefix}cluster/               reserved for RocksDb.Managed.Cloud.Cluster (the leader lease)
 /// </code>
 /// Local file names are unchanged, so the local directory is always a regular RocksDB directory.
@@ -34,6 +35,7 @@ internal static class CloudFileNames
     public const string CloudManifestName = "CLOUDMANIFEST";
     public const string IdentityName = "IDENTITY";
     public const string CurrentName = "CURRENT";
+    public const string PendingDeletesName = "PENDING-DELETES";
 
     public static CloudFileKind Classify(string fileName, out ulong number)
     {
@@ -59,6 +61,8 @@ internal static class CloudFileNames
     public static string IdentityKey(string prefix) => prefix + IdentityName;
 
     public static string CurrentKey(string prefix, ulong epoch) => EpochDirectory(prefix, epoch) + CurrentName;
+
+    public static string PendingDeletesKey(string prefix, ulong epoch) => EpochDirectory(prefix, epoch) + PendingDeletesName;
 
     public static string FileKey(string prefix, ulong epoch, string fileName) => EpochDirectory(prefix, epoch) + fileName;
 
