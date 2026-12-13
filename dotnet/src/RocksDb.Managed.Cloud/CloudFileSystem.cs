@@ -161,11 +161,11 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         {
             if (cm is null) throw new RocksDbException(StatusCode.NotFound, "no cloud database at " + Describe(""));
             SetManifest(CloudManifest.Decode(cm.Value.Data), cm.Value.Version);
-            (ulong epoch, byte[] current)? found = await FindCurrentAsync(_manifest, ct).ConfigureAwait(false);
+            CloudCurrent? found = await FindCurrentAsync(_manifest, ct).ConfigureAwait(false);
             if (found is null) throw new RocksDbException(StatusCode.NotFound, "the cloud database at " + Describe("") + " has no CURRENT yet");
             await CheckIdentityAsync(ct).ConfigureAwait(false);
-            _epoch = found.Value.epoch;
-            await InstallCurrentAsync(found.Value.current, appendOnly: true, ct).ConfigureAwait(false);
+            _epoch = found.Value.Epoch;
+            await InstallCurrentAsync(found.Value, appendOnly: true, ct).ConfigureAwait(false);
             await LoadIndexAsync(deleteOrphans: false, ct).ConfigureAwait(false);
             ScanLocalCache();
             return;
@@ -187,7 +187,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                 throw new RocksDbException(StatusCode.InvalidArgument,
                     "the local directory " + _dbDir + " holds a database that is not in the cloud; migrate it with CloudMigration.MigrateToCloudAsync");
             }
-            var created = new CloudManifest("", [new CloudEpoch(1, 0, _options.WriterId, DateTimeOffset.UtcNow)]);
+            var created = new CloudManifest("", [new CloudEpoch(1, 0, _options.WriterId, DateTimeOffset.UtcNow) { BaseManifest = "" }]);
             string version;
             try
             {
@@ -205,8 +205,11 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
 
         CloudManifest existing = CloudManifest.Decode(cm.Value.Data);
         SetManifest(existing, cm.Value.Version);
-        (ulong epoch, byte[] current)? cur = await FindCurrentAsync(existing, ct).ConfigureAwait(false);
+        CloudCurrent? cur = await FindCurrentAsync(existing, ct).ConfigureAwait(false);
         ulong firstFileNumber = existing.Current.FirstFileNumber;
+        ulong baseEpoch = 0;
+        string baseManifest = "";
+        long baseManifestSize = 0;
         if (cur is null)
         {
             // Created, but the first writer died before its first CURRENT upload: the database is still empty.
@@ -219,13 +222,17 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         else
         {
             await CheckIdentityAsync(ct).ConfigureAwait(false);
-            string manifestName = await InstallCurrentAsync(cur.Value.current, appendOnly: false, ct).ConfigureAwait(false);
-            RemoveStaleLocalManifests(manifestName);
+            long installed = await InstallCurrentAsync(cur.Value, appendOnly: false, ct).ConfigureAwait(false);
+            RemoveStaleLocalManifests(cur.Value.ManifestName);
             RecoveredVersionState state = ManifestReader.RecoverFromDirectory(_local, _dbDir, null, out _);
-            firstFileNumber = Math.Max(firstFileNumber, state.NextFileNumber);
+            CloudFileNames.Classify(cur.Value.ManifestName, out ulong manifestNumber);
+            firstFileNumber = Math.Max(firstFileNumber, Math.Max(state.NextFileNumber, manifestNumber + 1));
+            baseEpoch = cur.Value.Epoch;
+            baseManifest = cur.Value.ManifestName;
+            baseManifestSize = installed;
         }
 
-        CloudManifest next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow);
+        CloudManifest next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize);
         string nextVersion;
         try
         {
@@ -258,11 +265,11 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             SetManifest(CloudManifest.Decode(cm.Value.Data), cm.Value.Version);
             changed = true;
         }
-        (ulong epoch, byte[] current)? found = await FindCurrentAsync(CloudManifest, cancellationToken).ConfigureAwait(false);
+        CloudCurrent? found = await FindCurrentAsync(CloudManifest, cancellationToken).ConfigureAwait(false);
         if (found is null) return changed;
-        Volatile.Write(ref _epoch, found.Value.epoch);
+        Volatile.Write(ref _epoch, found.Value.Epoch);
         long before = Statistics.MetadataBytesDownloaded;
-        await InstallCurrentAsync(found.Value.current, appendOnly: true, cancellationToken).ConfigureAwait(false);
+        await InstallCurrentAsync(found.Value, appendOnly: true, cancellationToken).ConfigureAwait(false);
         return changed || Statistics.MetadataBytesDownloaded != before;
     }
 
@@ -275,18 +282,50 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         }
     }
 
-    /// <summary>The newest epoch that has a CURRENT object, and its content.</summary>
-    private async ValueTask<(ulong epoch, byte[] current)?> FindCurrentAsync(CloudManifest manifest, CancellationToken ct)
+    /// <summary>The database state to open: a MANIFEST, the epoch whose prefix holds it, and how much of it counts.</summary>
+    /// <param name="Epoch">Epoch whose key prefix holds the MANIFEST.</param>
+    /// <param name="ManifestName">The MANIFEST file name.</param>
+    /// <param name="MaxSize">Bytes of it that belong to the state (-1: all of it).</param>
+    private readonly record struct CloudCurrent(ulong Epoch, string ManifestName, long MaxSize);
+
+    /// <summary>
+    /// The current database state. The newest epoch's own CURRENT when it has uploaded one; otherwise the MANIFEST that epoch
+    /// recovered from, cut to the size it read (<see cref="CloudEpoch.BaseManifest"/>). A CURRENT that an older, fenced writer
+    /// uploaded after the newest epoch's writer looked is a lineage that lost: it is never used. Epochs recorded by older
+    /// versions (no base) fall back to the newest epoch that has a CURRENT.
+    /// </summary>
+    private async ValueTask<CloudCurrent?> FindCurrentAsync(CloudManifest manifest, CancellationToken ct)
     {
+        CloudEpoch latest = manifest.Current;
+        (byte[] Data, string Version)? own = await _store.GetAsync(CloudFileNames.CurrentKey(_prefix, latest.Epoch), ct).ConfigureAwait(false);
+        if (own is not null) return new CloudCurrent(latest.Epoch, ParseCurrent(own.Value.Data), -1);
+        if (latest.BaseManifest is { } baseManifest)
+        {
+            return baseManifest.Length == 0 ? null : new CloudCurrent(latest.BaseEpoch, baseManifest, latest.BaseManifestSize);
+        }
         ReadOnlySpan<CloudEpoch> epochs = manifest.Epochs;
-        ulong[] numbers = new ulong[epochs.Length];
-        for (int i = 0; i < epochs.Length; i++) numbers[i] = epochs[i].Epoch;
+        ulong[] numbers = new ulong[epochs.Length - 1];
+        for (int i = 0; i < numbers.Length; i++) numbers[i] = epochs[i].Epoch;
         for (int i = numbers.Length - 1; i >= 0; i--)
         {
             (byte[] Data, string Version)? c = await _store.GetAsync(CloudFileNames.CurrentKey(_prefix, numbers[i]), ct).ConfigureAwait(false);
-            if (c is not null) return (numbers[i], c.Value.Data);
+            if (c is null) continue;
+            string name = ParseCurrent(c.Value.Data);
+            CloudFileNames.Classify(name, out ulong number);
+            return new CloudCurrent(manifest.EpochOf(number), name, -1);
         }
         return null;
+    }
+
+    private static string ParseCurrent(byte[] current)
+    {
+        if (current.Length < 2 || current[^1] != (byte)'\n') throw RocksDbException.Corruption("cloud CURRENT does not end with newline");
+        string manifestName = System.Text.Encoding.UTF8.GetString(current, 0, current.Length - 1);
+        if (CloudFileNames.Classify(manifestName, out _) != CloudFileKind.Manifest)
+        {
+            throw RocksDbException.Corruption("cloud CURRENT names no MANIFEST: " + manifestName);
+        }
+        return manifestName;
     }
 
     /// <summary>A database id in the cloud must match the local one (the local WALs would otherwise be replayed into it).</summary>
@@ -316,27 +355,28 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
     /// <summary>
     /// Makes the local CURRENT and the MANIFEST it names equal to the cloud's. With <paramref name="appendOnly"/> an
     /// existing local MANIFEST of the same name is extended in place (a secondary instance may be tailing it); otherwise
-    /// it is replaced. Returns the MANIFEST name.
+    /// it is replaced. Returns the MANIFEST's size.
     /// </summary>
-    private async ValueTask<string> InstallCurrentAsync(byte[] current, bool appendOnly, CancellationToken ct)
+    private async ValueTask<long> InstallCurrentAsync(CloudCurrent state, bool appendOnly, CancellationToken ct)
     {
-        if (current.Length < 2 || current[^1] != (byte)'\n') throw RocksDbException.Corruption("cloud CURRENT does not end with newline");
-        string manifestName = System.Text.Encoding.UTF8.GetString(current, 0, current.Length - 1);
-        if (CloudFileNames.Classify(manifestName, out ulong manifestNumber) != CloudFileKind.Manifest)
-        {
-            throw RocksDbException.Corruption("cloud CURRENT names no MANIFEST: " + manifestName);
-        }
-        CloudManifest map = CloudManifest;
-        string key = CloudFileNames.FileKey(_prefix, map.EpochOf(manifestNumber), manifestName);
+        string manifestName = state.ManifestName;
+        byte[] current = System.Text.Encoding.UTF8.GetBytes(manifestName + "\n");
+        string key = CloudFileNames.FileKey(_prefix, state.Epoch, manifestName);
         ObjectMetadata? meta = await _store.GetMetadataAsync(key, ct).ConfigureAwait(false);
         if (meta is null) throw RocksDbException.Corruption("cloud CURRENT names a missing MANIFEST: " + key);
+        long size = meta.Value.Size;
+        if (state.MaxSize >= 0)
+        {
+            if (size < state.MaxSize) throw RocksDbException.Corruption("the MANIFEST " + key + " is shorter than the epoch recorded (" + size + " < " + state.MaxSize + ")");
+            size = state.MaxSize;
+        }
         string localManifest = LocalPath1(manifestName);
         long localSize = File.Exists(localManifest) ? new FileInfo(localManifest).Length : -1;
-        if (appendOnly && localSize >= 0 && localSize <= meta.Value.Size)
+        if (appendOnly && localSize >= 0 && localSize <= size)
         {
-            if (localSize < meta.Value.Size)
+            if (localSize < size)
             {
-                byte[] delta = new byte[meta.Value.Size - localSize];
+                byte[] delta = new byte[size - localSize];
                 int n = await ReadFullyAsync(key, localSize, delta, ct).ConfigureAwait(false);
                 await using (var f = new FileStream(localManifest, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 {
@@ -345,14 +385,19 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                 Statistics.AddMetadataDownload(n);
             }
         }
-        else if (localSize != meta.Value.Size || !appendOnly)
+        else if (localSize != size || !appendOnly)
         {
             string tmp = localManifest + ".cloudtmp";
             long n = await _store.DownloadFileAsync(key, tmp, ct).ConfigureAwait(false);
+            if (n > size)
+            {
+                await using var f = new FileStream(tmp, FileMode.Open, FileAccess.Write, FileShare.None);
+                f.SetLength(size); // records a fenced writer appended after this state was recorded
+            }
             File.Move(tmp, localManifest, overwrite: true);
             Statistics.AddMetadataDownload(n);
         }
-        lock (_lock) _index[manifestName] = new CloudObject(key, meta.Value.Size);
+        lock (_lock) _index[manifestName] = new CloudObject(key, size);
 
         string localCurrent = LocalPath1(CloudFileNames.CurrentName);
         if (!File.Exists(localCurrent) || !(await File.ReadAllBytesAsync(localCurrent, ct).ConfigureAwait(false)).AsSpan().SequenceEqual(current))
@@ -360,7 +405,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             await WriteLocalAtomicallyAsync(CloudFileNames.CurrentName, current, ct).ConfigureAwait(false);
             Statistics.AddMetadataDownload(current.Length);
         }
-        return manifestName;
+        return size;
     }
 
     private void RemoveStaleLocalManifests(string keep)
@@ -396,7 +441,8 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             {
                 if (map.EpochOf(number) == epoch)
                 {
-                    lock (_lock) _index[name] = new CloudObject(o.Key, o.Size);
+                    // TryAdd: the installed MANIFEST is already indexed at the size that belongs to the state.
+                    lock (_lock) _index.TryAdd(name, new CloudObject(o.Key, o.Size));
                 }
                 else
                 {

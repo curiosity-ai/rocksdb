@@ -84,6 +84,26 @@ acknowledged write missing or a malformed value. All three failed to finish, tho
 A side effect of the GCS fix: fake-gcs-server enforces preconditions on single-request uploads, so the GCS
 conditional-write conformance tests now run on the emulator instead of being skipped.
 
-### Second 4 h run
+### Second 4 h run (2026-12-13): failed, fixed
+
+Stopped after 41 minutes. The S3 cluster stopped at 32 minutes: every node failed to open the cloud database with
+`cloud CURRENT names a missing MANIFEST: e000077/MANIFEST-032086`. Again no acknowledged write was lost, but this
+was a real bug in the epoch design:
+
+1. n0 opened epoch 76 (its first file number was 32083) and created MANIFEST-032086.
+2. n1 started opening epoch 77 at the same time and read the store before n0's MANIFEST and CURRENT uploads landed.
+   n0's fence check had passed because n1 had not committed yet.
+3. n1 committed epoch 77, also starting at 32083, then died before its own first CURRENT upload.
+4. Every later opener took the newest CURRENT it could find (epoch 76's) and mapped MANIFEST-032086 by number to
+   epoch 77, where no such object exists.
+
+Fix: each epoch records the MANIFEST it recovered from and the bytes it read. The database state is the newest epoch's
+own CURRENT, or else that recorded base. Anything a superseded writer uploads after the new writer has looked is never
+read; it falls in the new epoch's range, so the next writer deletes it as an orphan.
+`ACurrentUploadedByAFencedWriterAfterTheNextOneLookedIsIgnored` replays the sequence. Azure and GCS were stopped at the
+same time so that all three runs would be on the fixed code. At that point they had 0.80 M and 0.76 M acknowledged
+writes, 30 and 28 leader changes, and no violations.
+
+### Third 4 h run
 
 Pending.

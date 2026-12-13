@@ -1,3 +1,4 @@
+using System.Text;
 namespace RocksDb.Managed.Cloud.Tests;
 
 /// <summary>The end-to-end scenarios over <see cref="InMemoryObjectStore"/>.</summary>
@@ -15,7 +16,7 @@ public sealed class CloudFileSystemTests
     public void CloudManifestRoundTripsAndMapsFileNumbers()
     {
         var m = new CloudManifest("db-id", [new CloudEpoch(1, 0, "a", DateTimeOffset.UnixEpoch)]);
-        m = m.WithNewEpoch(10, "b", DateTimeOffset.UnixEpoch).WithNewEpoch(25, "c", DateTimeOffset.UnixEpoch);
+        m = m.WithNewEpoch(10, "b", DateTimeOffset.UnixEpoch, 0, "", 0).WithNewEpoch(25, "c", DateTimeOffset.UnixEpoch, 2, "MANIFEST-000012", 345);
         CloudManifest d = CloudManifest.Decode(m.Encode());
         Assert.AreEqual("db-id", d.DbId);
         Assert.AreEqual(3, d.Epochs.Length);
@@ -26,6 +27,11 @@ public sealed class CloudFileSystemTests
         Assert.AreEqual(3UL, d.EpochOf(25));
         Assert.AreEqual(3UL, d.EpochOf(ulong.MaxValue));
         Assert.AreEqual("c", d.Current.Writer);
+        Assert.IsNull(d.Epochs[0].BaseManifest); // not recorded (an epoch written by an older version)
+        Assert.AreEqual("", d.Epochs[1].BaseManifest);
+        Assert.AreEqual("MANIFEST-000012", d.Current.BaseManifest);
+        Assert.AreEqual(2UL, d.Current.BaseEpoch);
+        Assert.AreEqual(345L, d.Current.BaseManifestSize);
         RocksDbException e = Assert.ThrowsExactly<RocksDbException>(() => CloudManifest.Decode("{\"format\":1}"u8));
         Assert.AreEqual(StatusCode.Corruption, e.Code);
     }
@@ -75,6 +81,56 @@ public sealed class CloudFileSystemTests
         {
             T.AssertRange(db.Database, 0, 200);
         }
+    }
+
+    [TestMethod]
+    public async Task ACurrentUploadedByAFencedWriterAfterTheNextOneLookedIsIgnored()
+    {
+        // Writer A (epoch 1) flushes and stops. Writer B records epoch 2 from A's MANIFEST and dies before its own first
+        // CURRENT upload. A, not knowing it is fenced yet, then uploads more MANIFEST records and a CURRENT that names a
+        // MANIFEST numbered inside epoch 2's range. The database is epoch 2's view: A's late uploads are never read.
+        var store = new InMemoryObjectStore();
+        var cloud = new CloudStorageOptions { Store = store, Prefix = "db/" };
+        using var dir = new TempDir("fork");
+        await using (CloudDatabase db = await CloudDatabase.OpenAsync(dir.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.Fill(db.Database, 0, 100);
+            await db.Database.FlushAsync();
+        }
+        (byte[] Data, string Version) cm = (await store.GetAsync("db/CLOUDMANIFEST", CancellationToken.None))!.Value;
+        CloudManifest map = CloudManifest.Decode(cm.Data);
+        string manifest = Encoding.UTF8.GetString((await store.GetAsync("db/e000001/CURRENT", CancellationToken.None))!.Value.Data).TrimEnd('\n');
+        string manifestKey = "db/e000001/" + manifest;
+        byte[] manifestBytes = (await store.GetAsync(manifestKey, CancellationToken.None))!.Value.Data;
+        using var scratch = new TempDir("fork-scratch");
+        await File.WriteAllBytesAsync(Path.Combine(scratch.Path, manifest), manifestBytes);
+        await File.WriteAllTextAsync(Path.Combine(scratch.Path, "CURRENT"), manifest + "\n");
+        RocksDb.Managed.Db.RecoveredVersionState state = RocksDb.Managed.Db.ManifestReader.RecoverFromDirectory(RocksDb.Managed.Env.LocalFileSystem.Instance, scratch.Path, null, out _);
+        CloudManifest withB = map.WithNewEpoch(state.NextFileNumber, "b", DateTimeOffset.UtcNow, 1, manifest, manifestBytes.Length);
+        await store.PutAsync("db/CLOUDMANIFEST", withB.Encode(), WriteCondition.IfVersionMatches(cm.Version), CancellationToken.None);
+
+        // A's late uploads: junk appended to its MANIFEST, and a CURRENT naming a MANIFEST it numbered past epoch 2's start.
+        await store.PutAsync(manifestKey, (byte[])[.. manifestBytes, .. new byte[100]], WriteCondition.None, CancellationToken.None);
+        string late = "MANIFEST-" + (state.NextFileNumber + 3).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+        await store.PutAsync("db/e000001/" + late, manifestBytes, WriteCondition.None, CancellationToken.None);
+        await store.PutAsync("db/e000001/CURRENT", Encoding.UTF8.GetBytes(late + "\n"), WriteCondition.None, CancellationToken.None);
+
+        using var reader = new TempDir("fork-reader");
+        await using (CloudDatabase r = await CloudDatabase.OpenReaderAsync(reader.Path, reader.Path + "-secondary", cloud, T.Options(), CancellationToken.None))
+        {
+            T.AssertRange(r.Database, 0, 100);
+        }
+        using var c = new TempDir("fork-c");
+        await using (CloudDatabase db = await CloudDatabase.OpenAsync(c.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.AssertRange(db.Database, 0, 100);
+            T.Fill(db.Database, 100, 100);
+            await db.Database.FlushAsync();
+        }
+        Assert.IsFalse(store.Keys().Contains("db/e000001/" + late), "the fenced writer's MANIFEST is an orphan of the new epoch's range");
+        CloudManifest final = CloudManifest.Decode((await store.GetAsync("db/CLOUDMANIFEST", CancellationToken.None))!.Value.Data);
+        Assert.AreEqual(manifest, final.Current.BaseManifest);
+        Assert.AreEqual(1UL, final.Current.BaseEpoch);
     }
 
     [TestMethod]

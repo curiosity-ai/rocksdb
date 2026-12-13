@@ -247,7 +247,7 @@ public static class CloudMigration
     /// <summary>Writes the CLOUDMANIFEST (epoch 1 owns every file): from now on the cloud database exists.</summary>
     private static async ValueTask CommitAsync(CloudStorageOptions cloud, string dbId, CancellationToken ct)
     {
-        var manifest = new CloudManifest(dbId, [new CloudEpoch(1, 0, cloud.WriterId + " (migration)", DateTimeOffset.UtcNow)]);
+        var manifest = new CloudManifest(dbId, [new CloudEpoch(1, 0, cloud.WriterId + " (migration)", DateTimeOffset.UtcNow) { BaseManifest = "" }]);
         try
         {
             await cloud.Store.PutAsync(CloudFileNames.CloudManifestKey(cloud.Prefix), manifest.Encode(), WriteCondition.IfNotExists, ct).ConfigureAwait(false);

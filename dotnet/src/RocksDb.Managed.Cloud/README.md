@@ -70,7 +70,7 @@ uploads become large. MANIFEST syncs happen per flush/compaction, never per user
 ### Epochs and fencing (`CLOUDMANIFEST`)
 
 ```
-{prefix}CLOUDMANIFEST          epochs: [{epoch, firstFileNumber, writer, created}], JSON
+{prefix}CLOUDMANIFEST          epochs: [{epoch, firstFileNumber, writer, created, baseManifest, baseEpoch, baseManifestSize}], JSON
 {prefix}IDENTITY
 {prefix}e000007/CURRENT        written by the writer of epoch 7
 {prefix}e000007/000123.sst     file 123 was created by epoch 7 (also MANIFEST-*, OPTIONS-*, *.blob)
@@ -87,6 +87,12 @@ onwards, and the writer stores its files under its own key prefix. As a result:
 * a writer checks that its epoch is still the newest before every MANIFEST/CURRENT upload and before deleting objects.
   A superseded writer's next flush fails (`IsFenced`) instead of reporting data as durable that nobody would ever read,
   and it never deletes a file the new writer uses.
+
+The fence check and the upload it guards are two requests, so a superseded writer can still land a MANIFEST or CURRENT
+upload just after the new writer read the store. Each epoch therefore records the MANIFEST its writer recovered from and
+how many bytes of it it read (`baseManifest`, `baseEpoch`, `baseManifestSize`). Readers and writers open the newest
+epoch's own CURRENT, or, until it has uploaded one, exactly that base: a CURRENT or MANIFEST records uploaded late by a
+superseded writer belong to a lineage that lost and are never read (found by the soak test).
 
 Objects that no epoch can reference any more (for example a zombie's outputs) are deleted when the next writer opens
 the database (`DeleteOrphansOnOpen`).
