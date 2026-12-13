@@ -63,7 +63,12 @@ continue. A clean shutdown or `StepDownAsync` also releases it, which lets a fol
 2. It catches its WAL up from the **most up-to-date** member among those that promised, ranked by the term of the WAL
    it holds, then by WAL position.
 3. It takes the lease (compare-and-swap) and opens the database as its writer. That opens a new cloud epoch, which also
-   fences the old leader's storage writes.
+   fences the old leader's storage writes. Right before committing the epoch, after every read the epoch is based on,
+   it renews the lease once more, and it gives up if the lease was taken over meanwhile. Nothing renews the lease while
+   the open runs, and the open can be slow (an object store that stalls). Without this check, a candidate whose open
+   outlasted its lease would commit an epoch over the one of the leader that took over, fencing it off and dropping
+   whatever that leader had flushed after the candidate's reads. The epoch commit is conditional on the version read
+   before the renewal, so a leader elected after the renewal cannot have committed in between.
 4. It **flushes** the recovered WAL into the object store before accepting its first write.
 
 **WAL shipping.** The leader ships its WAL files' bytes, as they are written, to every follower. Each follower writes
@@ -92,6 +97,7 @@ leader's WAL (the new leader flushed everything older) and reopens its replica.
 | Leader partitioned from the other nodes | Writes fail (no majority); it releases the lease; the majority elects a new leader; when the partition heals, the old leader rejoins as a follower |
 | Object store outage / errors | SDK retries; a flush that cannot upload puts the leader's database into background error; the leader steps down and the cluster re-elects once the store is reachable; followers retry their refreshes |
 | Two candidates at once | Promises and the lease compare-and-swap leave at most one leader per term |
+| Candidate stalled while opening as the writer (store stalls, process paused) | Its lease runs out and another node takes over; when the open resumes, the lease renewal before the epoch commit fails and it continues as a follower |
 | Zombie leader (paused, then resumes) | Its lease renewal fails, its storage writes are fenced by the newer epoch, members that promised a newer term refuse its WAL |
 
 ## Configuration notes

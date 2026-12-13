@@ -588,3 +588,4 @@ See src/RocksDb.Managed.Cloud/README.md, src/RocksDb.Managed.Cloud.Cluster/READM
 - [ ] Reader file index only grows between replica reopens (prune entries the current MANIFEST no longer names)
 - [x] A superseded writer's delayed delete cannot remove a file the new epoch's base MANIFEST names: writer opens commit within half of `FileDeletionDelay` (suspend-aware clock) or start over
 - [x] Delayed deletes survive writer crashes: per-epoch `PENDING-DELETES` record (ages, no cross-machine clocks); the next writer waits only the rest of the delay (S3 soak: 19k leaked SSTs when leaders lived shorter than the delay)
+- [x] Cluster: a candidate renews its lease right before committing its writer epoch (`CloudStorageOptions.BeforeWriterCommit`); a candidate whose open outlasted its lease fenced the next leader and dropped what it had flushed (Azure 8 h soak, 39 violations)

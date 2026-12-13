@@ -94,6 +94,13 @@ how many bytes of it it read (`baseManifest`, `baseEpoch`, `baseManifestSize`). 
 epoch's own CURRENT, or, until it has uploaded one, exactly that base: a CURRENT or MANIFEST records uploaded late by a
 superseded writer belong to a lineage that lost and are never read (found by the soak test).
 
+A new epoch drops everything its predecessor writes after the new writer's reads, so opening a writer must be
+something only the rightful writer does. `CloudStorageOptions.BeforeWriterCommit` runs right before the epoch commit,
+after those reads, and can abort the open. The cluster layer uses it to renew its leader lease there, so a node that
+lost the lease while its open was stalled cannot fence off the leader that took over. Because the commit is conditional
+on the `CLOUDMANIFEST` version read before the hook, a check that succeeds in the hook cannot be overtaken by a writer
+that commits in between.
+
 Objects that no epoch can reference any more (for example a zombie's outputs) are deleted when the next writer opens
 the database (`DeleteOrphansOnOpen`).
 

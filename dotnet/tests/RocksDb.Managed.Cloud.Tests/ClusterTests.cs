@@ -20,6 +20,8 @@ public sealed class ClusterTests
         public readonly string[] Members;
         public readonly Dictionary<string, CloudClusterNode> Nodes = new();
         public readonly TimeSpan Lease;
+        /// <summary>Per-node store (e.g. a wrapper that holds requests); null: <see cref="Store"/> for every node.</summary>
+        public Func<string, IObjectStore>? StoreFor;
 
         public Cluster(IObjectStore store, int size, TimeSpan lease)
         {
@@ -35,7 +37,7 @@ public sealed class ClusterTests
             NodeId = id,
             Members = Members,
             LocalPath = Dir.Sub(id),
-            Cloud = new CloudStorageOptions { Store = Store, Prefix = Prefix },
+            Cloud = new CloudStorageOptions { Store = StoreFor?.Invoke(id) ?? Store, Prefix = Prefix },
             LeaseDuration = Lease,
             CatchUpInterval = TimeSpan.FromMilliseconds(10),
             RefreshInterval = TimeSpan.FromMilliseconds(200),
@@ -200,6 +202,94 @@ public sealed class ClusterTests
         await EventuallyHasRangeAsync(back, 0, 400);
         await EventuallyHasRangeAsync(back, 1000, 50);
         Assert.AreEqual(CloudClusterRole.Follower, back.Role);
+    }
+
+    [TestMethod]
+    public async Task ANodeWhoseWriterOpenOutlastsItsLeaseDoesNotFenceTheNextLeader()
+    {
+        // n0's object store link stalls while n0, having won an election and taken the lease, opens the database as its
+        // writer (nothing renews the lease meanwhile). Another node takes the lease over and leads. When n0's open
+        // resumes, it must not commit an epoch over the new leader's: that would fence the new leader off, and whatever
+        // the new leader flushed after n0's reads (with its WAL deleted) would be lost.
+        var shared = new InMemoryObjectStore();
+        var n0Store = new HeldStore(shared);
+        await using var c = new Cluster(shared, 3, TimeSpan.FromMilliseconds(800)) { StoreFor = id => id == "n0" ? n0Store : shared };
+        CloudClusterNode? n0 = null;
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        n0Store.BeforeGet = key =>
+        {
+            // The writer open's first read; a follower's refresh reads it too, but only as a follower.
+            if (!key.EndsWith(CloudFileNames.CloudManifestName, StringComparison.Ordinal) || n0?.Role != CloudClusterRole.Candidate || release.Task.IsCompleted)
+            {
+                return Task.CompletedTask;
+            }
+            held.TrySetResult();
+            return release.Task;
+        };
+        await c.StartAllAsync();
+        n0 = c.Nodes["n0"];
+        int n0LeaderTransitions = 0;
+        n0.RoleChanged += (_, role) =>
+        {
+            if (role == CloudClusterRole.Leader && held.Task.IsCompleted) Interlocked.Increment(ref n0LeaderTransitions);
+        };
+        CloudClusterNode leader = await c.WaitForLeaderAsync();
+        await PutRangeAsync(leader, 0, 100);
+
+        // Crash leaders until n0 wins an election (and stalls in its open).
+        for (int round = 0; !held.Task.IsCompleted; round++)
+        {
+            Assert.IsTrue(round < 20, "n0 never won an election");
+            if (leader.NodeId == "n0")
+            {
+                await c.CrashAsync("n0");
+                n0 = await c.StartAsync("n0");
+                n0.RoleChanged += (_, role) =>
+                {
+                    if (role == CloudClusterRole.Leader && held.Task.IsCompleted) Interlocked.Increment(ref n0LeaderTransitions);
+                };
+            }
+            else
+            {
+                string crashed = leader.NodeId;
+                await c.CrashAsync(crashed);
+                await Task.WhenAny(held.Task, WaitForOtherLeaderAsync(c, crashed));
+                await c.StartAsync(crashed);
+            }
+            if (!held.Task.IsCompleted) leader = await c.WaitForLeaderAsync();
+        }
+
+        // n0 is stalled with the lease; the lease runs out and another node leads, writes and flushes.
+        CloudClusterNode next = await c.WaitForLeaderAsync(not: "n0", timeout: TimeSpan.FromSeconds(30));
+        await PutRangeAsync(next, 1000, 100);
+        await next.Database!.FlushAsync();
+        await PutRangeAsync(next, 2000, 100);
+
+        release.TrySetResult();
+        await Task.Delay(c.Lease * 3); // n0's open finishes (and fails) meanwhile
+        Assert.AreEqual(0, Volatile.Read(ref n0LeaderTransitions), "n0 became the leader after its lease had been taken over");
+        CloudClusterNode now = await c.WaitForLeaderAsync();
+        Assert.AreEqual(next.NodeId, now.NodeId, "the leader that took over was deposed");
+        await PutRangeAsync(now, 3000, 50);
+        await EventuallyHasRangeAsync(now, 0, 100);
+        await EventuallyHasRangeAsync(now, 1000, 100);
+        await EventuallyHasRangeAsync(now, 2000, 100);
+        await EventuallyHasRangeAsync(now, 3000, 50);
+        await EventuallyHasRangeAsync(c.Nodes["n0"], 1000, 100);
+    }
+
+    private static async Task WaitForOtherLeaderAsync(Cluster c, string not)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            foreach (CloudClusterNode n in c.Nodes.Values)
+            {
+                if (n.IsLeader && n.NodeId != not) return;
+            }
+            await Task.Delay(20);
+        }
     }
 
     [TestMethod]

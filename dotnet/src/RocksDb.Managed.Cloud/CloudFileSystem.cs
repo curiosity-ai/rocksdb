@@ -198,6 +198,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             }
             var created = new CloudManifest("", [new CloudEpoch(1, 0, _options.WriterId, DateTimeOffset.UtcNow) { BaseManifest = "" }]);
             string version;
+            if (_options.BeforeWriterCommit is { } createCheck) await createCheck(ct).ConfigureAwait(false);
             try
             {
                 version = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), created.Encode(), WriteCondition.IfNotExists, ct)
@@ -271,6 +272,8 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             }
 
             next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize);
+            // Last, after every read the epoch is based on: the commit below is conditional on the version read before it.
+            if (_options.BeforeWriterCommit is { } check) await check(ct).ConfigureAwait(false);
             try
             {
                 nextVersion = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), next.Encode(),

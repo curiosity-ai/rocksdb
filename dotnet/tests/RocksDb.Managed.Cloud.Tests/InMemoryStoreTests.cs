@@ -491,15 +491,23 @@ internal sealed class ManualClock : TimeProvider
     public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
 }
 
-/// <summary>Forwards to another store and runs <see cref="BeforeDownload"/> before every whole-object download.</summary>
+/// <summary>
+/// Forwards to another store and runs <see cref="BeforeDownload"/> before every whole-object download and
+/// <see cref="BeforeGet"/> before every small-object read.
+/// </summary>
 internal sealed class HeldStore(IObjectStore inner) : IObjectStore
 {
     public Func<string, Task>? BeforeDownload { get; set; }
+    public Func<string, Task>? BeforeGet { get; set; }
 
     public string Description => "held " + inner.Description;
 
     public ValueTask<ObjectMetadata?> GetMetadataAsync(string key, CancellationToken cancellationToken) => inner.GetMetadataAsync(key, cancellationToken);
-    public ValueTask<(byte[] Data, string Version)?> GetAsync(string key, CancellationToken cancellationToken) => inner.GetAsync(key, cancellationToken);
+    public async ValueTask<(byte[] Data, string Version)?> GetAsync(string key, CancellationToken cancellationToken)
+    {
+        if (BeforeGet is { } hook) await hook(key).ConfigureAwait(false);
+        return await inner.GetAsync(key, cancellationToken).ConfigureAwait(false);
+    }
     public ValueTask<int> ReadAsync(string key, long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
         inner.ReadAsync(key, offset, destination, cancellationToken);
     public ValueTask<string> PutAsync(string key, ReadOnlyMemory<byte> data, WriteCondition condition, CancellationToken cancellationToken) =>

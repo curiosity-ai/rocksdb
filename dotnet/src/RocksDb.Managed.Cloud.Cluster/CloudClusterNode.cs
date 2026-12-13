@@ -678,7 +678,30 @@ public sealed class CloudClusterNode : IAsyncDisposable
         MaxManifestFileSize = _cloud.MaxManifestFileSize,
         DeleteOrphansOnOpen = _cloud.DeleteOrphansOnOpen,
         FileDeletionDelay = _cloud.FileDeletionDelay,
+        BeforeWriterCommit = ConfirmLeaseBeforeCommitAsync,
     };
+
+    /// <summary>
+    /// Writer open, right before the epoch commit (holding <see cref="_gate"/>): renews the lease, so that a node whose
+    /// open outlasted its lease cannot fence off the leader that took over meanwhile. The open can take long (a slow or
+    /// unreachable object store) and nothing renews the lease while it runs. The commit is conditional on the
+    /// CLOUDMANIFEST version read before this renewal, so a leader elected after it cannot have committed an epoch that
+    /// this commit then overwrites; this node's epoch can only come before that leader's, which then builds on it.
+    /// </summary>
+    private async ValueTask ConfirmLeaseBeforeCommitAsync(CancellationToken ct)
+    {
+        string? version = _heldVersion ?? throw new NotLeaderException(NodeId + " holds no lease", null);
+        long start = Environment.TickCount64;
+        LeaseRecord next = _held with { Renewals = _held.Renewals + 1 };
+        string? renewed = await _lease.TryRenewAsync(next, version, ct).ConfigureAwait(false);
+        if (renewed is null)
+        {
+            throw new NotLeaderException(NodeId + " lost the lease of term " + _held.Term + " while opening the database as its writer", null);
+        }
+        _held = next;
+        _heldVersion = renewed;
+        _lastRenewStart = start;
+    }
 
     /// <summary>Leader -> follower (holding <see cref="_gate"/>): stop shipping, fail waiting writes, reopen as a replica.</summary>
     private async ValueTask StepDownLockedAsync(string reason, bool release, CancellationToken ct)

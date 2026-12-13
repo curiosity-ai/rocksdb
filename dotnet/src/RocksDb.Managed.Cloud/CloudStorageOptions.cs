@@ -58,6 +58,15 @@ public sealed class CloudStorageOptions
     public bool DeleteOrphansOnOpen { get; init; } = true;
 
     /// <summary>
+    /// Called by a writer open right before it commits its epoch (the conditional write of the CLOUDMANIFEST that fences
+    /// off older writers), after every read the new epoch is based on. Throw to abort the open; nothing is committed and
+    /// the exception propagates. Use it to confirm that this process may still become the writer, e.g. that it still
+    /// holds an external lease: because the commit is conditional on the CLOUDMANIFEST version read before this call, a
+    /// check that succeeds here cannot be overtaken by a writer that committed in between. Null (default): no check.
+    /// </summary>
+    public Func<CancellationToken, ValueTask>? BeforeWriterCommit { get; init; }
+
+    /// <summary>
     /// Below this <see cref="FileDeletionDelay"/> a writer open is not bounded by the delay (see
     /// <see cref="FileDeletionDelay"/>): half of a shorter delay is too little time for an ordinary open.
     /// </summary>
