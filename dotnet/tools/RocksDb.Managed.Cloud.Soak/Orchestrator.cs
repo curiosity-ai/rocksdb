@@ -793,15 +793,19 @@ internal sealed class Orchestrator
         }
         using (Process self = Process.GetCurrentProcess())
         {
-            sb.Append("| orchestrator ").Append(self.WorkingSet64 >> 20).Append("MiB heap ").Append(GC.GetTotalMemory(false) >> 20).Append("MiB");
+            sb.Append("| orchestrator ").Append(self.WorkingSet64 >> 20).Append("MiB heap ").Append(GC.GetTotalMemory(false) >> 20).Append("MiB committed ")
+                .Append(GC.GetGCMemoryInfo().TotalCommittedBytes >> 20).Append("MiB threads ").Append(self.Threads.Count);
         }
         long acceptErrors = 0;
         string? lastAcceptError = null;
+        int open = 0;
         foreach (ChaosProxy p in AllProxies())
         {
+            open += p.ActiveConnections;
             acceptErrors += Interlocked.Read(ref p.AcceptErrors);
             lastAcceptError = p.LastAcceptError ?? lastAcceptError;
         }
+        sb.Append(" proxy-connections ").Append(open);
         if (acceptErrors > 0) sb.Append(" proxy-accept-errors ").Append(acceptErrors).Append(" (").Append(lastAcceptError).Append(')');
         Log("PROGRESS " + elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) + " ok " + _ok + " uncertain " + _uncertain + " rejected " + _rejected +
             " transport-errors " + _transportErrors + " leader-checks " + _readChecks + " follower-checks " + _followerChecks + " stale-retries " + _staleRetries +

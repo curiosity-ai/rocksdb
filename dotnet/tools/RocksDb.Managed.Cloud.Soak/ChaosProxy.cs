@@ -15,6 +15,15 @@ internal sealed class ChaosProxy : IAsyncDisposable
     private readonly IPEndPoint _upstream;
     private readonly CancellationTokenSource _stop = new();
     private readonly HashSet<(Socket, Socket)> _active = new();
+
+    /// <summary>Client connections currently being forwarded.</summary>
+    public int ActiveConnections
+    {
+        get
+        {
+            lock (_lock) return _active.Count;
+        }
+    }
     private readonly Lock _lock = new();
     private readonly Task _accept;
 
