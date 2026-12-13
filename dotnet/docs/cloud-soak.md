@@ -134,3 +134,55 @@ The longest write gaps came from majority and whole-cluster kills: no write can 
 and recovers the WAL. Uncertain writes are those whose connection broke before the answer arrived. The checker accepts
 either outcome for them, and the final read settles which one happened. Process memory stayed bounded: nodes
 130-290 MiB RSS, the orchestrator's heap rising and falling between 30 MiB and 1.1 GiB with no upward trend.
+
+### Fourth 4 h run (2026-12-13): Azure and GCS passed, S3 failed, fixed
+
+Code at f45c8d3, the first run with the writer-open deadline; seed 482075 (Azure) and 482079 (GCS).
+
+| | Azure (Azurite) | GCS (fake-gcs-server) |
+|---|---|---|
+| Acknowledged writes | 4,079,163 | 3,586,543 |
+| Uncertain / rejected writes | 640 / 435 | 780 / 377 |
+| Leader / follower read checks | 163,143 / 94,786 | 143,447 / 84,652 |
+| Leader changes (max term) | 223 (689) | 204 (1159) |
+| Longest write gap | 41 s | 40 s |
+| Faults injected | 496 | 493 |
+| Violations | 0 | 0 |
+| Final verification | passed | passed |
+
+The S3 run failed three times without a single violation, for two different reasons:
+
+- **The orchestrator ran out of file descriptors.** It died twice with the runtime's bare `Out of memory.`, after 1 h 31 m
+  and 1 h 54 m. Underneath was descriptor exhaustion: while the S3 emulator was slow, the chaos proxies kept accepting
+  connections, and each one held two sockets open while its upstream connect hung. The proxies now cap open connections
+  at 256, give up on an upstream connect after 5 s, and re-issue a pending accept every 2 s;
+  `TcpClusterServer`'s accept loop got the same re-issue. With that fix the orchestrator held a flat ~220 descriptors.
+- **Obsolete SSTs leaked until the cluster could no longer elect a working leader.** The soak's leaders lasted about
+  45 s on average, shorter than its 60 s deletion delay. A writer that is killed or replaced loses the deletes it was
+  still waiting on, and the next writer never makes them: the files stay listed as obsolete nowhere and are not
+  orphans, since they belong to an older epoch. After 3 h 37 m the bucket held 19,317 SSTs (1.6 GB). Every open listed
+  20 pages from the slow emulator, leaders were deposed before they finished opening, and acknowledged writes stopped
+  at 695,532. A writer now records the deletes it is waiting on in its epoch's `PENDING-DELETES` object, with how long
+  each has already waited, and the next writer picks them up and waits only for the rest of the delay (see "Deletes" in
+  the cloud README).
+
+### Fifth 4 h run (2026-12-13): passed
+
+Code at 53b0ddb; seed 28881032 (S3) and 28881040 (Azure, GCS). Same machine as before, all three providers at the same
+time.
+
+| | S3 (moto) | Azure (Azurite) | GCS (fake-gcs-server) |
+|---|---|---|---|
+| Duration | 4 h 00 m | 4 h 00 m | 4 h 00 m |
+| Acknowledged writes | 3,287,229 | 3,872,299 | 3,619,896 |
+| Uncertain / rejected writes | 794 / 401 | 675 / 388 | 942 / 367 |
+| Leader / follower read checks | 131,470 / 75,474 | 154,861 / 89,544 | 144,779 / 83,000 |
+| Leader changes (max term) | 200 (838) | 208 (863) | 215 (1111) |
+| Longest write gap | 37 s | 35 s | 35 s |
+| Faults injected | 489 | 497 | 496 |
+| Violations | 0 | 0 | 0 |
+| Final verification | passed | passed | passed |
+
+The S3 bucket, sampled every 5 minutes, stayed between 202 and 1,241 objects for the whole run, about 30-75 MiB, and
+rose and fell with no upward trend. At the end, every model key matched, followers caught up, and the database migrated
+back to a local directory matched key for key on all three providers.
