@@ -78,6 +78,31 @@ public sealed class CloudFileSystemTests
     }
 
     [TestMethod]
+    public async Task TruncatedObjectsAreDetectedAndRewritten()
+    {
+        var store = new InMemoryObjectStore();
+        var cloud = new CloudStorageOptions { Store = store, Prefix = "db/" };
+        using var dir = new TempDir("trunc");
+        store.TruncateNextWrites(1); // the CLOUDMANIFEST that creates the database
+        await using (CloudDatabase db = await CloudDatabase.OpenAsync(dir.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.Fill(db.Database, 0, 100);
+            store.TruncateNextWrites(3); // the SST, then the MANIFEST and CURRENT of the flush
+            await db.Database.FlushAsync();
+            T.Fill(db.Database, 100, 100);
+            await db.Database.FlushAsync();
+        }
+        using var other = new TempDir("trunc2");
+        store.TruncateNextWrites(1); // the reopening writer's CLOUDMANIFEST
+        await using (CloudDatabase db = await CloudDatabase.OpenAsync(other.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.AssertRange(db.Database, 0, 200);
+        }
+        (byte[] Data, string Version)? cm = await store.GetAsync("db/CLOUDMANIFEST", CancellationToken.None);
+        Assert.AreEqual(2, CloudManifest.Decode(cm!.Value.Data).Epochs.Length);
+    }
+
+    [TestMethod]
     public async Task ATransientUploadFailureIsRetriedByTheBarrier()
     {
         var store = new InMemoryObjectStore();

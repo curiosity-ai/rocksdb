@@ -47,7 +47,10 @@ internal sealed class ChaosProxy : IAsyncDisposable
     /// <summary>Refuse new connections (closed at once).</summary>
     public volatile bool Refuse;
 
-    public long Connections, ResetsInjected;
+    public long Connections, ResetsInjected, AcceptErrors;
+
+    /// <summary>The last exception the accept loop survived, for the progress log.</summary>
+    public volatile string? LastAcceptError;
 
     public void Clear()
     {
@@ -96,26 +99,40 @@ internal sealed class ChaosProxy : IAsyncDisposable
             {
                 return;
             }
-            catch (SocketException)
+            catch (Exception e)
             {
+                // Never let the loop die: a dead accept loop leaves the port listening with a full backlog, which looks
+                // like a permanent outage to the clients.
+                Interlocked.Increment(ref AcceptErrors);
+                LastAcceptError = e.GetType().Name + ": " + e.Message;
+                await Task.Delay(10).ConfigureAwait(false);
                 continue;
             }
-            Interlocked.Increment(ref Connections);
-            if (Refuse)
+            try
             {
+                Interlocked.Increment(ref Connections);
+                if (Refuse)
+                {
+                    Abort(client);
+                    continue;
+                }
+                _ = Task.Run(() => ServeAsync(client));
+            }
+            catch (Exception e)
+            {
+                Interlocked.Increment(ref AcceptErrors);
+                LastAcceptError = e.GetType().Name + ": " + e.Message;
                 Abort(client);
-                continue;
             }
-            _ = Task.Run(() => ServeAsync(client));
         }
     }
 
     private async Task ServeAsync(Socket client)
     {
         var upstream = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-        client.NoDelay = true;
         try
         {
+            client.NoDelay = true;
             await upstream.ConnectAsync(_upstream, _stop.Token).ConfigureAwait(false);
         }
         catch (Exception)

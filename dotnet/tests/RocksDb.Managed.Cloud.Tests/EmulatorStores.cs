@@ -125,13 +125,6 @@ public sealed class GcsObjectStoreConformance : ObjectStoreConformance
     protected override IObjectStore? CreateStore() => EmulatorStores.Gcs();
 
     protected override int LargeFileSize => 12 << 20;
-
-    // GcsObjectStore sends ifGenerationMatch with every conditional upload (real GCS enforces it on resumable uploads),
-    // but fake-gcs-server only checks it for uploadType=multipart, and the official client uploads resumably.
-    protected override string? PreconditionsNotEnforcedReason =>
-        Environment.GetEnvironmentVariable("ROCKSDB_CLOUD_GCS_ENFORCES_PRECONDITIONS") == "1"
-            ? null
-            : "fake-gcs-server ignores ifGenerationMatch on resumable uploads; set ROCKSDB_CLOUD_GCS_ENFORCES_PRECONDITIONS=1 against real GCS";
 }
 
 [TestClass]

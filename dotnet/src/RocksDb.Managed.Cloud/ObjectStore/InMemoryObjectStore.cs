@@ -14,6 +14,7 @@ public sealed class InMemoryObjectStore : IObjectStore
     private long _nextVersion;
     private long _requests;
     private int _failWrites;
+    private int _truncateWrites;
 
     /// <inheritdoc/>
     public string Description => "memory://";
@@ -32,6 +33,22 @@ public sealed class InMemoryObjectStore : IObjectStore
 
     /// <summary>Makes the next <paramref name="count"/> writes (puts and uploads) fail with <see cref="ObjectStoreErrorKind.Other"/>.</summary>
     public void FailNextWrites(int count) => Volatile.Write(ref _failWrites, count);
+
+    /// <summary>
+    /// Makes the next <paramref name="count"/> writes succeed but keep only the first half of the bytes (an object store that
+    /// breaks write atomicity, as some emulators do when an upload is cut).
+    /// </summary>
+    public void TruncateNextWrites(int count) => Volatile.Write(ref _truncateWrites, count);
+
+    private bool TakeOne(ref int counter)
+    {
+        while (true)
+        {
+            int n = Volatile.Read(ref counter);
+            if (n <= 0) return false;
+            if (Interlocked.CompareExchange(ref counter, n - 1, n) == n) return true;
+        }
+    }
 
     /// <summary>Returns a copy of every key currently stored.</summary>
     public List<string> Keys()
@@ -99,7 +116,8 @@ public sealed class InMemoryObjectStore : IObjectStore
             if (condition.IsIfNotExists && exists) throw Precondition(key, condition);
             if (condition.Version is not null && (!exists || current.Version != condition.Version)) throw Precondition(key, condition);
             string version = (++_nextVersion).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            _objects[key] = (data.ToArray(), version);
+            byte[] stored = TakeOne(ref _truncateWrites) ? data[..(data.Length / 2)].ToArray() : data.ToArray();
+            _objects[key] = (stored, version);
             return ValueTask.FromResult(version);
         }
     }

@@ -149,11 +149,13 @@ public sealed class TcpClusterServer : IAsyncDisposable
             {
                 return;
             }
-            catch (SocketException)
+            catch (Exception)
             {
+                // Keep accepting whatever went wrong with one connection (aborted handshakes, descriptor exhaustion):
+                // a dead accept loop would leave the port listening with nobody serving it.
+                await Task.Delay(10).ConfigureAwait(false);
                 continue;
             }
-            client.NoDelay = true;
             _ = Task.Run(() => ServeAsync(client));
         }
     }
@@ -164,6 +166,7 @@ public sealed class TcpClusterServer : IAsyncDisposable
         {
             try
             {
+                client.NoDelay = true;
                 NetworkStream s = client.GetStream();
                 while (!_stop.IsCancellationRequested)
                 {

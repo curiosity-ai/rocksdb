@@ -391,7 +391,6 @@ tools/cloud-emulators.sh stop
 | `ROCKSDB_CLOUD_S3_ENDPOINT` (+ `ROCKSDB_CLOUD_S3_ACCESS_KEY` / `_SECRET_KEY`) | any S3-compatible endpoint (moto, MinIO, LocalStack) |
 | `ROCKSDB_CLOUD_AZURE_CONNECTION_STRING` | Azurite or a storage account |
 | `ROCKSDB_CLOUD_GCS_ENDPOINT` | fake-gcs-server's JSON API base URL |
-| `ROCKSDB_CLOUD_GCS_ENFORCES_PRECONDITIONS=1` | run the GCS precondition checks (fake-gcs-server ignores `ifGenerationMatch` on resumable uploads) |
 
 ## Cloud cluster soak (`tools/RocksDb.Managed.Cloud.Soak`)
 

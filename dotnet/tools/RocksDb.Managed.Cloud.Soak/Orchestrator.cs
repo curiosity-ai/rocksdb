@@ -53,6 +53,7 @@ internal sealed class Orchestrator
         public Process? Process;
         public string[] Args = [];
         public string LogPath = "";
+        public StreamWriter? Log;
     }
 
     /// <summary>Per key: every value it may hold now (null = absent). One writer owns each key, so updates are ordered.</summary>
@@ -193,14 +194,45 @@ internal sealed class Orchestrator
     {
         NodeProc n = _nodes[i];
         if (n.Process is { HasExited: false }) return;
+        if (n.Process is not null)
+        {
+            n.Process.WaitForExit(); // drains the redirected output into the old log writer
+            n.Process.Dispose();
+            n.Process = null;
+        }
+        if (n.Log is not null)
+        {
+            lock (n.Log) n.Log.Dispose();
+        }
         var psi = new ProcessStartInfo(Environment.ProcessPath!, n.Args) { RedirectStandardOutput = true, RedirectStandardError = true };
+        // A hard heap limit makes a leak fail loudly in the node's log (and keeps three concurrent soaks inside the machine).
+        psi.Environment["DOTNET_GCHeapHardLimit"] = "0x20000000"; // 512 MiB
+        psi.Environment["DOTNET_GCConserveMemory"] = "5";
         Process p = Process.Start(psi)!;
         var w = new StreamWriter(n.LogPath, append: true) { AutoFlush = true };
-        p.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (w) w.WriteLine(e.Data); };
-        p.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (w) w.WriteLine("ERR " + e.Data); };
+        n.Log = w;
+        p.OutputDataReceived += (_, e) => WriteLogLine(w, e.Data, "");
+        p.ErrorDataReceived += (_, e) => WriteLogLine(w, e.Data, "ERR ");
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
         n.Process = p;
+    }
+
+    private static void WriteLogLine(StreamWriter w, string? line, string prefix)
+    {
+        if (line is null) return;
+        lock (w)
+        {
+            try
+            {
+                w.Write(prefix);
+                w.WriteLine(line);
+            }
+            catch (ObjectDisposedException)
+            {
+                // a late line after the node was restarted
+            }
+        }
     }
 
     private void KillNode(int i)
@@ -723,14 +755,54 @@ internal sealed class Orchestrator
         return ok && Interlocked.Read(ref _violations) == 0 ? 0 : 1;
     }
 
+    private IEnumerable<ChaosProxy> AllProxies()
+    {
+        foreach (ChaosProxy p in _storeProxies) yield return p;
+        if (_gcsUploadProxy is not null) yield return _gcsUploadProxy;
+        foreach (ChaosProxy? p in _peerProxies)
+        {
+            if (p is not null) yield return p;
+        }
+    }
+
+    private static long RssMiB(int pid)
+    {
+        try
+        {
+            foreach (string line in File.ReadLines("/proc/" + pid.ToString(CultureInfo.InvariantCulture) + "/status"))
+            {
+                if (line.StartsWith("VmRSS:", StringComparison.Ordinal))
+                    return long.Parse(line.AsSpan(6).Trim().TrimEnd("kB").Trim(), CultureInfo.InvariantCulture) >> 10;
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return -1;
+    }
+
     private async Task ProgressAsync(TimeSpan elapsed)
     {
         var sb = new StringBuilder();
         for (int i = 0; i < Nodes; i++)
         {
             NodeStatus? s = await StatusAsync(i);
-            sb.Append(_ids[i]).Append('=').Append(s is { } st ? st.Role + "/t" + st.Term : (IsRunning(i) ? "?" : "down")).Append(' ');
+            sb.Append(_ids[i]).Append('=').Append(s is { } st ? st.Role + "/t" + st.Term : (IsRunning(i) ? "?" : "down"));
+            if (IsRunning(i)) sb.Append('/').Append(RssMiB(_nodes[i].Process!.Id)).Append("MiB");
+            sb.Append(' ');
         }
+        using (Process self = Process.GetCurrentProcess())
+        {
+            sb.Append("| orchestrator ").Append(self.WorkingSet64 >> 20).Append("MiB heap ").Append(GC.GetTotalMemory(false) >> 20).Append("MiB");
+        }
+        long acceptErrors = 0;
+        string? lastAcceptError = null;
+        foreach (ChaosProxy p in AllProxies())
+        {
+            acceptErrors += Interlocked.Read(ref p.AcceptErrors);
+            lastAcceptError = p.LastAcceptError ?? lastAcceptError;
+        }
+        if (acceptErrors > 0) sb.Append(" proxy-accept-errors ").Append(acceptErrors).Append(" (").Append(lastAcceptError).Append(')');
         Log("PROGRESS " + elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) + " ok " + _ok + " uncertain " + _uncertain + " rejected " + _rejected +
             " transport-errors " + _transportErrors + " leader-checks " + _readChecks + " follower-checks " + _followerChecks + " stale-retries " + _staleRetries +
             " violations " + _violations + " leader-changes " + _leaderChanges + " max-term " + _maxTerm + " max-write-gap " + _maxGapMs + " ms | " + sb);

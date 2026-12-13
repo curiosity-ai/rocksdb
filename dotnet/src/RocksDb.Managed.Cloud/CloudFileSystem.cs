@@ -191,7 +191,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             string version;
             try
             {
-                version = await _store.PutAsync(CloudFileNames.CloudManifestKey(_prefix), created.Encode(), WriteCondition.IfNotExists, ct)
+                version = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), created.Encode(), WriteCondition.IfNotExists, ct)
                     .ConfigureAwait(false);
             }
             catch (ObjectStoreException e) when (e.Kind == ObjectStoreErrorKind.PreconditionFailed)
@@ -229,7 +229,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         string nextVersion;
         try
         {
-            nextVersion = await _store.PutAsync(CloudFileNames.CloudManifestKey(_prefix), next.Encode(),
+            nextVersion = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), next.Encode(),
                 WriteCondition.IfVersionMatches(cm.Value.Version), ct).ConfigureAwait(false);
         }
         catch (ObjectStoreException e) when (e.Kind == ObjectStoreErrorKind.PreconditionFailed)
@@ -528,7 +528,16 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         string key = CloudFileNames.FileKey(_prefix, Epoch, name);
         long size = new FileInfo(path).Length;
         long start = Stopwatch.GetTimestamp();
-        await _store.UploadFileAsync(key, path, ct).ConfigureAwait(false);
+        string version = await _store.UploadFileAsync(key, path, ct).ConfigureAwait(false);
+        if (!await StoredSizeMatchesAsync(key, version, size, ct).ConfigureAwait(false))
+        {
+            // The store kept part of the file (it broke write atomicity): upload it again, once.
+            version = await _store.UploadFileAsync(key, path, ct).ConfigureAwait(false);
+            if (!await StoredSizeMatchesAsync(key, version, size, ct).ConfigureAwait(false))
+            {
+                throw RocksDbException.IOError("the object store kept a truncated copy of " + key + " twice");
+            }
+        }
         Statistics.AddUpload(size, Stopwatch.GetElapsedTime(start));
         lock (_lock)
         {
@@ -635,7 +644,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         long start = Stopwatch.GetTimestamp();
         try
         {
-            await _store.PutAsync(key, data, WriteCondition.None, ct).ConfigureAwait(false);
+            await PutVerifiedAsync(key, data, WriteCondition.None, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException and not RocksDbException)
         {
@@ -656,6 +665,32 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                 if (e.Epoch < Epoch) ScheduleCloudDelete(CloudFileNames.CurrentKey(_prefix, e.Epoch));
             }
         }
+    }
+
+    /// <summary>
+    /// False when the object at <paramref name="key"/> is still the version this writer created but holds a different number
+    /// of bytes than were sent. Object stores write objects atomically, but emulators (and proxies) have been seen to commit a
+    /// partial body when an upload is cut; the database's own files must never point at such an object.
+    /// </summary>
+    private async ValueTask<bool> StoredSizeMatchesAsync(string key, string version, long size, CancellationToken ct)
+    {
+        ObjectMetadata? meta = await _store.GetMetadataAsync(key, ct).ConfigureAwait(false);
+        return meta is not { } m || m.Version != version || m.Size == size;
+    }
+
+    /// <summary>
+    /// A put followed by <see cref="StoredSizeMatchesAsync"/>; a truncated copy is replaced (compare-and-swap on its version,
+    /// so only the broken object this writer created is ever overwritten).
+    /// </summary>
+    private async ValueTask<string> PutVerifiedAsync(string key, byte[] data, WriteCondition condition, CancellationToken ct)
+    {
+        string version = await _store.PutAsync(key, data, condition, ct).ConfigureAwait(false);
+        for (int attempt = 0; !await StoredSizeMatchesAsync(key, version, data.Length, ct).ConfigureAwait(false); attempt++)
+        {
+            if (attempt == 2) throw RocksDbException.IOError("the object store kept a truncated copy of " + key + " three times");
+            version = await _store.PutAsync(key, data, WriteCondition.IfVersionMatches(version), ct).ConfigureAwait(false);
+        }
+        return version;
     }
 
     private RocksDbException FencedException() =>

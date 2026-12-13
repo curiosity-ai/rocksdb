@@ -78,8 +78,18 @@ internal sealed class CloudLease(IObjectStore store, string prefix, TimeSpan dur
         if (current.Value.Version != _observedVersion)
         {
             _observedVersion = current.Value.Version;
-            _observed = LeaseRecord.Decode(current.Value.Data);
             _observedSince = now;
+            try
+            {
+                _observed = LeaseRecord.Decode(current.Value.Data);
+            }
+            catch (RocksDbException e) when (e.Code == StatusCode.Corruption)
+            {
+                // An unreadable lease (an object store that kept part of a write): its holder is unknown, so it is treated as
+                // held until it has not changed for the takeover time, then replaced by a conditional write on this version.
+                _observed = null;
+                return false;
+            }
             return _observed.Value.Holder.Length == 0; // released by its holder: free at once
         }
         if (_observed?.Holder.Length == 0) return true;
