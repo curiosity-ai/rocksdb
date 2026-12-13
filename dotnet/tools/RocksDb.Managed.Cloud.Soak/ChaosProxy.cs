@@ -1,3 +1,4 @@
+using RocksDb.Managed;
 using System.Net;
 using System.Net.Sockets;
 
@@ -168,7 +169,9 @@ internal sealed class ChaosProxy : IAsyncDisposable
 
     private async Task PumpAsync(Socket from, Socket to, bool toUpstream)
     {
-        byte[] buffer = new byte[64 * 1024];
+        // Pooled: connections churn constantly under the injected resets, and a fresh buffer per connection and direction
+        // ends up as old-generation garbage that inflates the orchestrator's heap.
+        byte[] buffer = RocksArrayPool<byte>.Shared.Rent(16 * 1024);
         try
         {
             while (!_stop.IsCancellationRequested)
@@ -198,6 +201,10 @@ internal sealed class ChaosProxy : IAsyncDisposable
         catch (Exception)
         {
             // connection gone
+        }
+        finally
+        {
+            RocksArrayPool<byte>.Shared.Return(buffer); // every receive and send on it has completed
         }
     }
 

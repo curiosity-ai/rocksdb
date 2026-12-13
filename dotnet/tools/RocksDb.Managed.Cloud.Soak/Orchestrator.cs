@@ -772,6 +772,10 @@ internal sealed class Orchestrator
         {
             sb.Append("| orchestrator ").Append(self.WorkingSet64 >> 20).Append("MiB heap ").Append(GC.GetTotalMemory(false) >> 20).Append("MiB committed ")
                 .Append(GC.GetGCMemoryInfo().TotalCommittedBytes >> 20).Append("MiB threads ").Append(self.Threads.Count);
+            // The GC sizes itself from the memory cgroup (shared by every process in it), not from the machine.
+            GCMemoryInfo gc = GC.GetGCMemoryInfo();
+            sb.Append(" gc-load ").Append(gc.MemoryLoadBytes >> 20).Append('/').Append(gc.TotalAvailableMemoryBytes >> 20)
+                .Append("MiB (high ").Append(gc.HighMemoryLoadThresholdBytes >> 20).Append("MiB)");
         }
         long acceptErrors = 0;
         string? lastAcceptError = null;
