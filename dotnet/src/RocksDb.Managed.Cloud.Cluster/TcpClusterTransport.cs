@@ -136,18 +136,35 @@ public sealed class TcpClusterServer : IAsyncDisposable
     /// </summary>
     public void Attach(CloudClusterNode node) => Volatile.Write(ref _node, node);
 
+    /// <summary>A pending accept is cancelled and issued again after this long.</summary>
+    private static readonly TimeSpan AcceptRetryInterval = TimeSpan.FromSeconds(2);
+
     private async Task AcceptLoopAsync()
     {
+        var attempt = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         while (!_stop.IsCancellationRequested)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                if (!attempt.TryReset())
+                {
+                    attempt.Dispose();
+                    attempt = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                }
+                attempt.CancelAfter(AcceptRetryInterval);
+                client = await _listener.AcceptTcpClientAsync(attempt.Token).ConfigureAwait(false);
             }
             catch (Exception) when (_stop.IsCancellationRequested)
             {
+                attempt.Dispose();
                 return;
+            }
+            catch (OperationCanceledException)
+            {
+                // A pending accept is re-issued periodically: a fresh accept tries the queue at once, so connections
+                // queued while an earlier accept failed (descriptor exhaustion) are served even if no new one arrives.
+                continue;
             }
             catch (Exception)
             {
@@ -158,6 +175,7 @@ public sealed class TcpClusterServer : IAsyncDisposable
             }
             _ = Task.Run(() => ServeAsync(client));
         }
+        attempt.Dispose();
     }
 
     private async Task ServeAsync(TcpClient client)

@@ -780,13 +780,16 @@ internal sealed class Orchestrator
         long acceptErrors = 0;
         string? lastAcceptError = null;
         int open = 0;
+        long overLimit = 0;
         foreach (ChaosProxy p in AllProxies())
         {
             open += p.ActiveConnections;
+            overLimit += Interlocked.Read(ref p.RefusedOverLimit);
             acceptErrors += Interlocked.Read(ref p.AcceptErrors);
             lastAcceptError = p.LastAcceptError ?? lastAcceptError;
         }
         sb.Append(" proxy-connections ").Append(open);
+        if (overLimit > 0) sb.Append(" proxy-refused-over-limit ").Append(overLimit);
         if (acceptErrors > 0) sb.Append(" proxy-accept-errors ").Append(acceptErrors).Append(" (").Append(lastAcceptError).Append(')');
         Log("PROGRESS " + elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) + " ok " + _ok + " uncertain " + _uncertain + " rejected " + _rejected +
             " transport-errors " + _transportErrors + " leader-checks " + _readChecks + " follower-checks " + _followerChecks + " stale-retries " + _staleRetries +

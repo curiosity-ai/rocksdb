@@ -17,14 +17,26 @@ internal sealed class ChaosProxy : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly HashSet<(Socket, Socket)> _active = new();
 
-    /// <summary>Client connections currently being forwarded.</summary>
-    public int ActiveConnections
-    {
-        get
-        {
-            lock (_lock) return _active.Count;
-        }
-    }
+    /// <summary>
+    /// At most this many client connections at once, counting those still connecting upstream; more are closed at once.
+    /// Without a bound, clients that time out and retry against a slow upstream pile up half-open pairs until the
+    /// process runs out of file descriptors, and then the proxy (or the runtime itself) fails.
+    /// </summary>
+    public const int MaxConnections = 256;
+
+    /// <summary>How long a new connection may take to reach the upstream before it is closed.</summary>
+    private static readonly TimeSpan UpstreamConnectTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>A pending accept is cancelled and issued again after this long (a fresh accept tries the queue at once).</summary>
+    private static readonly TimeSpan AcceptRetryInterval = TimeSpan.FromSeconds(2);
+
+    private int _open;
+
+    /// <summary>Client connections open now (connecting upstream or being forwarded).</summary>
+    public int ActiveConnections => Volatile.Read(ref _open);
+
+    /// <summary>Connections closed at once because <see cref="MaxConnections"/> were open.</summary>
+    public long RefusedOverLimit;
     private readonly Lock _lock = new();
     private readonly Task _accept;
 
@@ -98,16 +110,29 @@ internal sealed class ChaosProxy : IAsyncDisposable
 
     private async Task AcceptLoopAsync()
     {
+        var attempt = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         while (!_stop.IsCancellationRequested)
         {
             Socket client;
             try
             {
-                client = await _listener.AcceptSocketAsync(_stop.Token).ConfigureAwait(false);
+                if (!attempt.TryReset())
+                {
+                    attempt.Dispose();
+                    attempt = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                }
+                attempt.CancelAfter(AcceptRetryInterval);
+                client = await _listener.AcceptSocketAsync(attempt.Token).ConfigureAwait(false);
             }
             catch (Exception) when (_stop.IsCancellationRequested)
             {
+                attempt.Dispose();
                 return;
+            }
+            catch (OperationCanceledException)
+            {
+                // Nothing to accept for a while (or the pending accept was lost after an accept error): ask again.
+                continue;
             }
             catch (Exception e)
             {
@@ -126,6 +151,13 @@ internal sealed class ChaosProxy : IAsyncDisposable
                     Abort(client);
                     continue;
                 }
+                if (Interlocked.Increment(ref _open) > MaxConnections)
+                {
+                    Interlocked.Decrement(ref _open);
+                    Interlocked.Increment(ref RefusedOverLimit);
+                    Abort(client);
+                    continue;
+                }
                 _ = Task.Run(() => ServeAsync(client));
             }
             catch (Exception e)
@@ -135,15 +167,30 @@ internal sealed class ChaosProxy : IAsyncDisposable
                 Abort(client);
             }
         }
+        attempt.Dispose();
     }
 
     private async Task ServeAsync(Socket client)
+    {
+        try
+        {
+            await ForwardAsync(client).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _open);
+        }
+    }
+
+    private async Task ForwardAsync(Socket client)
     {
         var upstream = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         try
         {
             client.NoDelay = true;
-            await upstream.ConnectAsync(_upstream, _stop.Token).ConfigureAwait(false);
+            using var connect = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            connect.CancelAfter(UpstreamConnectTimeout);
+            await upstream.ConnectAsync(_upstream, connect.Token).ConfigureAwait(false);
         }
         catch (Exception)
         {
