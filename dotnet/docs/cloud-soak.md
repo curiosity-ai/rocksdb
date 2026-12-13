@@ -104,6 +104,30 @@ read; it falls in the new epoch's range, so the next writer deletes it as an orp
 same time so that all three runs would be on the fixed code. At that point they had 0.80 M and 0.76 M acknowledged
 writes, 30 and 28 leader changes, and no violations.
 
-### Third 4 h run
+### Third 4 h run (2026-12-13): passed
 
-Pending.
+Code at bbc8e39; seed 21997933. As before, the three providers ran at the same time on one 4-core, 16 GiB machine
+with no swap.
+
+| | S3 (moto) | Azure (Azurite) | GCS (fake-gcs-server) |
+|---|---|---|---|
+| Duration | 4 h 00 m | 4 h 00 m | 4 h 00 m |
+| Acknowledged writes | 3,597,442 | 4,417,472 | 4,104,380 |
+| Uncertain / rejected writes | 675 / 362 | 656 / 364 | 796 / 319 |
+| Leader / follower read checks | 143,870 / 82,342 | 176,689 / 102,541 | 164,154 / 94,902 |
+| Leader changes (max term) | 197 (774) | 212 (726) | 195 (992) |
+| Longest write gap | 73 s | 38 s | 76 s |
+| Faults injected | 498 | 506 | 504 |
+| Violations | 0 | 0 | 0 |
+| Final verification | passed | passed | passed |
+
+Each run injected about 66 leader kills, 66 follower kills, 33 majority kills, 45 whole-cluster kills, 32 graceful
+restarts, 20 step-downs, 60 peer partitions, 42 peer-latency windows and, on the store links, 41 outages, 43
+connection-reset windows and 54 latency windows. At the end, the leader held all 8,000 model keys with the expected
+values, both followers caught up within 0.1 s, and the database migrated back to a plain local directory matched it key
+for key.
+
+The longest write gaps came from majority and whole-cluster kills: no write can be acknowledged until a quorum restarts
+and recovers the WAL. Uncertain writes are those whose connection broke before the answer arrived. The checker accepts
+either outcome for them, and the final read settles which one happened. Process memory stayed bounded: nodes
+130-290 MiB RSS, the orchestrator's heap rising and falling between 30 MiB and 1.1 GiB with no upward trend.

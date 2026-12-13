@@ -578,9 +578,12 @@ See src/RocksDb.Managed.Cloud/README.md, src/RocksDb.Managed.Cloud.Cluster/READM
 - [x] Cluster: object-store lease, promises + WAL catch-up from a majority, majority-acknowledged WAL shipping, secondary-instance read replicas sharing the SST objects, step-down on background errors / lost majority, TCP transport
 - [x] Chaos soak tool (multi-process, SIGKILL, chaos proxies on store and peer links)
 - [x] First 4 h soak findings fixed: truncated uploads detected and rewritten (size check + CAS, GCS single-request CRC32C puts), accept loops that survive errors, unreadable lease handled
+- [x] Second soak finding fixed: each epoch records its base MANIFEST, so late uploads by a superseded writer are never read
+- [x] 4 h chaos soak passed on all three emulators (2026-12-13, 3.6-4.4 M acknowledged writes each, ~200 leader changes, 0 violations)
 - [ ] Azure: MANIFEST as an append blob (no whole-object re-upload per sync)
 - [ ] gRPC/mTLS transport for the cloud cluster (the TCP transport is unauthenticated)
 - [ ] Linearizable reads on the leader (read index / lease reads); followers are eventually consistent
 - [ ] Persistent secondary cache for range-read blocks (survives restarts with a bounded local cache)
 - [ ] Column families other than default on followers use default options (fine for reads; document per-CF comparators)
 - [ ] Reader file index only grows between replica reopens (prune entries the current MANIFEST no longer names)
+- [ ] Superseded writer's delayed delete can pass its fence check just before a new epoch commits and remove a file the new epoch's base MANIFEST still names (needs the delete delay to expire at that instant); re-check the fence after the delete or keep deletes of base-MANIFEST files to the next writer
