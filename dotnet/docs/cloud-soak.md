@@ -159,7 +159,7 @@ The S3 run failed three times without a single violation, for two different reas
   `TcpClusterServer`'s accept loop got the same re-issue. With that fix the orchestrator held a flat ~220 descriptors.
 - **Obsolete SSTs leaked until the cluster could no longer elect a working leader.** The soak's leaders lasted about
   45 s on average, shorter than its 60 s deletion delay. A writer that is killed or replaced loses the deletes it was
-  still waiting on, and the next writer never makes them: the files stay listed as obsolete nowhere and are not
+  still waiting on, and the next writer never makes them: no MANIFEST lists the files any more, yet they are not
   orphans, since they belong to an older epoch. After 3 h 37 m the bucket held 19,317 SSTs (1.6 GB). Every open listed
   20 pages from the slow emulator, leaders were deposed before they finished opening, and acknowledged writes stopped
   at 695,532. A writer now records the deletes it is waiting on in its epoch's `PENDING-DELETES` object, with how long
