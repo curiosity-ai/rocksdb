@@ -134,6 +134,90 @@ public sealed class CloudFileSystemTests
     }
 
     [TestMethod]
+    public async Task AWriterOpenThatOutlivesHalfTheDeletionDelayStartsOver()
+    {
+        // Writer B is held while it downloads writer A's MANIFEST, long enough (on B's clock) that A could have deleted a
+        // file B's starting MANIFEST names. Meanwhile A flushes more data. B must not commit an epoch on the stale view:
+        // it starts over and bases its epoch on A's newer MANIFEST, so it also sees the data A flushed in between.
+        var store = new InMemoryObjectStore();
+        TimeSpan delay = TimeSpan.FromSeconds(60);
+        using var a = new TempDir("deadline-a");
+        await using CloudDatabase writerA = await CloudDatabase.OpenAsync(a.Path, new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay },
+            T.Options(), CancellationToken.None);
+        T.Fill(writerA.Database, 0, 100);
+        await writerA.Database.FlushAsync();
+
+        var clock = new ManualClock();
+        var held = new HeldStore(store);
+        int downloads = 0;
+        held.BeforeDownload = async key =>
+        {
+            if (!key.Contains("/MANIFEST-", StringComparison.Ordinal) || downloads++ > 0) return;
+            clock.Advance(delay / 2 + TimeSpan.FromSeconds(1));
+            T.Fill(writerA.Database, 100, 100);
+            await writerA.Database.FlushAsync();
+        };
+        using var b = new TempDir("deadline-b");
+        await using (CloudDatabase writerB = await CloudDatabase.OpenAsync(b.Path,
+            new CloudStorageOptions { Store = held, Prefix = "db/", FileDeletionDelay = delay, OpenClock = clock }, T.Options(), CancellationToken.None))
+        {
+            T.AssertRange(writerB.Database, 0, 200);
+            CloudEpoch current = writerB.FileSystem.CloudManifest.Current;
+            ObjectMetadata? baseObject = await store.GetMetadataAsync("db/e000001/" + current.BaseManifest, CancellationToken.None);
+            Assert.AreEqual(baseObject!.Value.Size, current.BaseManifestSize, "the epoch starts from A's MANIFEST as it was after A's second flush");
+            Assert.AreEqual(1L, writerB.FileSystem.Statistics.WriterOpenRestarts);
+            Assert.AreEqual(2, downloads);
+        }
+    }
+
+    [TestMethod]
+    public async Task AWriterOpenThatKeepsMissingItsDeadlineFailsWithoutCommitting()
+    {
+        var store = new InMemoryObjectStore();
+        TimeSpan delay = TimeSpan.FromSeconds(60);
+        using var a = new TempDir("deadline-fail-a");
+        await using CloudDatabase writerA = await CloudDatabase.OpenAsync(a.Path, new CloudStorageOptions { Store = store, Prefix = "db/", FileDeletionDelay = delay },
+            T.Options(), CancellationToken.None);
+        T.Fill(writerA.Database, 0, 100);
+        await writerA.Database.FlushAsync();
+        string versionBefore = (await store.GetMetadataAsync("db/CLOUDMANIFEST", CancellationToken.None))!.Value.Version;
+
+        var clock = new ManualClock();
+        var held = new HeldStore(store) { BeforeDownload = _ => { clock.Advance(delay); return Task.CompletedTask; } };
+        using var b = new TempDir("deadline-fail-b");
+        RocksDbException ex = await Assert.ThrowsExactlyAsync<RocksDbException>(async () =>
+            await CloudDatabase.OpenAsync(b.Path, new CloudStorageOptions { Store = held, Prefix = "db/", FileDeletionDelay = delay, OpenClock = clock },
+                T.Options(), CancellationToken.None));
+        Assert.AreEqual(StatusCode.TimedOut, ex.Code);
+        Assert.AreEqual(versionBefore, (await store.GetMetadataAsync("db/CLOUDMANIFEST", CancellationToken.None))!.Value.Version, "no epoch was committed");
+
+        // A was never fenced off and keeps working.
+        T.Fill(writerA.Database, 100, 100);
+        await writerA.Database.FlushAsync();
+        T.AssertRange(writerA.Database, 0, 200);
+    }
+
+    [TestMethod]
+    public async Task AShortDeletionDelayDoesNotBoundWriterOpens()
+    {
+        var store = new InMemoryObjectStore();
+        TimeSpan delay = CloudStorageOptions.MinDeletionDelayForOpenDeadline - TimeSpan.FromSeconds(1);
+        using var a = new TempDir("deadline-short-a");
+        await using (CloudDatabase db = await CloudDatabase.OpenAsync(a.Path, new CloudStorageOptions { Store = store, Prefix = "db/" }, T.Options(), CancellationToken.None))
+        {
+            T.Fill(db.Database, 0, 100);
+            await db.Database.FlushAsync();
+        }
+        var clock = new ManualClock();
+        var held = new HeldStore(store) { BeforeDownload = _ => { clock.Advance(TimeSpan.FromHours(1)); return Task.CompletedTask; } };
+        using var b = new TempDir("deadline-short-b");
+        await using CloudDatabase writerB = await CloudDatabase.OpenAsync(b.Path,
+            new CloudStorageOptions { Store = held, Prefix = "db/", FileDeletionDelay = delay, OpenClock = clock }, T.Options(), CancellationToken.None);
+        Assert.AreEqual(0L, writerB.FileSystem.Statistics.WriterOpenRestarts);
+        T.AssertRange(writerB.Database, 0, 100);
+    }
+
+    [TestMethod]
     public async Task TruncatedObjectsAreDetectedAndRewritten()
     {
         var store = new InMemoryObjectStore();
@@ -281,4 +365,37 @@ public sealed class CloudFileSystemTests
         Assert.IsTrue(won.Count >= 1);
         foreach (TempDir d in dirs) d.Dispose();
     }
+}
+
+/// <summary>A <see cref="TimeProvider"/> that only moves when told to.</summary>
+internal sealed class ManualClock : TimeProvider
+{
+    private long _ticks;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+}
+
+/// <summary>Forwards to another store and runs <see cref="BeforeDownload"/> before every whole-object download.</summary>
+internal sealed class HeldStore(IObjectStore inner) : IObjectStore
+{
+    public Func<string, Task>? BeforeDownload { get; set; }
+
+    public string Description => "held " + inner.Description;
+
+    public ValueTask<ObjectMetadata?> GetMetadataAsync(string key, CancellationToken cancellationToken) => inner.GetMetadataAsync(key, cancellationToken);
+    public ValueTask<(byte[] Data, string Version)?> GetAsync(string key, CancellationToken cancellationToken) => inner.GetAsync(key, cancellationToken);
+    public ValueTask<int> ReadAsync(string key, long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+        inner.ReadAsync(key, offset, destination, cancellationToken);
+    public ValueTask<string> PutAsync(string key, ReadOnlyMemory<byte> data, WriteCondition condition, CancellationToken cancellationToken) =>
+        inner.PutAsync(key, data, condition, cancellationToken);
+    public ValueTask<string> UploadFileAsync(string key, string localPath, CancellationToken cancellationToken) => inner.UploadFileAsync(key, localPath, cancellationToken);
+    public async ValueTask<long> DownloadFileAsync(string key, string localPath, CancellationToken cancellationToken)
+    {
+        if (BeforeDownload is { } hook) await hook(key).ConfigureAwait(false);
+        return await inner.DownloadFileAsync(key, localPath, cancellationToken).ConfigureAwait(false);
+    }
+    public ValueTask DeleteAsync(string key, CancellationToken cancellationToken) => inner.DeleteAsync(key, cancellationToken);
+    public IAsyncEnumerable<ObjectMetadata> ListAsync(string prefix, CancellationToken cancellationToken) => inner.ListAsync(prefix, cancellationToken);
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

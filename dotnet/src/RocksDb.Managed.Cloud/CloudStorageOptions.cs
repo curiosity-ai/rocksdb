@@ -34,6 +34,13 @@ public sealed class CloudStorageOptions
     /// <summary>
     /// How long an obsolete file stays in the object store after the database deleted it. Read replicas that still use
     /// an older version of the database need this; the cluster layer sets it. Default: delete at once.
+    /// <para>
+    /// When it is at least <see cref="MinDeletionDelayForOpenDeadline"/>, a writer that opens the database must commit its
+    /// epoch within half of this delay from its first read of the store, or it starts over with fresh reads (at most three
+    /// tries, then the open fails with <see cref="StatusCode.TimedOut"/>). That guarantees a writer it supersedes cannot
+    /// delete a file the new epoch's starting MANIFEST still names. With a shorter delay there is no such guarantee if a
+    /// writer open takes longer than the delay.
+    /// </para>
     /// </summary>
     public TimeSpan FileDeletionDelay { get; init; } = TimeSpan.Zero;
 
@@ -49,6 +56,15 @@ public sealed class CloudStorageOptions
     /// that had already been fenced off). They are deleted after <see cref="FileDeletionDelay"/>. Default true.
     /// </summary>
     public bool DeleteOrphansOnOpen { get; init; } = true;
+
+    /// <summary>
+    /// Below this <see cref="FileDeletionDelay"/> a writer open is not bounded by the delay (see
+    /// <see cref="FileDeletionDelay"/>): half of a shorter delay is too little time for an ordinary open.
+    /// </summary>
+    public static readonly TimeSpan MinDeletionDelayForOpenDeadline = TimeSpan.FromSeconds(30);
+
+    /// <summary>Clock that times writer opens against <see cref="FileDeletionDelay"/>; tests replace it.</summary>
+    internal TimeProvider OpenClock { get; init; } = SuspendAwareClock.Instance;
 
     internal void Validate()
     {

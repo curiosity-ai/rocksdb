@@ -586,4 +586,4 @@ See src/RocksDb.Managed.Cloud/README.md, src/RocksDb.Managed.Cloud.Cluster/READM
 - [ ] Persistent secondary cache for range-read blocks (survives restarts with a bounded local cache)
 - [ ] Column families other than default on followers use default options (fine for reads; document per-CF comparators)
 - [ ] Reader file index only grows between replica reopens (prune entries the current MANIFEST no longer names)
-- [ ] Superseded writer's delayed delete can pass its fence check just before a new epoch commits and remove a file the new epoch's base MANIFEST still names (needs the delete delay to expire at that instant); re-check the fence after the delete or keep deletes of base-MANIFEST files to the next writer
+- [x] A superseded writer's delayed delete cannot remove a file the new epoch's base MANIFEST names: writer opens commit within half of `FileDeletionDelay` (suspend-aware clock) or start over

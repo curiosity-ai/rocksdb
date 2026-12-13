@@ -118,6 +118,16 @@ Obsolete files are deleted locally at once, and from the object store after `Fil
 the cluster layer uses 5 minutes) so that replicas still reading an older version can finish. Readers never delete
 anything.
 
+The delay also protects a new writer's starting point. A superseded writer may still finish a compaction and delete its
+inputs, and its fence check only fails once the new epoch is committed. A file it can delete became obsolete after the
+new writer started reading the store (otherwise the new writer's base MANIFEST would not name it), and is deleted no
+earlier than `FileDeletionDelay` after that. So a writer open must commit its epoch within half of `FileDeletionDelay`
+of its first read, timed on a monotonic clock that keeps counting through machine suspend (`CLOCK_BOOTTIME` on Linux).
+An open that takes longer starts over with fresh reads (`Statistics.WriterOpenRestarts`); after three tries it fails
+with `TimedOut` without committing anything. The bound applies when `FileDeletionDelay` is at least 30 s
+(`MinDeletionDelayForOpenDeadline`). With a shorter or zero delay a writer open that takes longer than the delay
+gives no such guarantee, so use a delay of at least 30 s whenever a previous writer may still be running.
+
 ## Migration (both directions)
 
 ```csharp

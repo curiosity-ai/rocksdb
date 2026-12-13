@@ -156,6 +156,9 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
     private async ValueTask InitializeAsync(CancellationToken ct)
     {
         _local.CreateDirectoryIfMissing(_dbDir);
+        // Everything a writer bases its epoch on is read after this moment; see the deadline check before the commit.
+        TimeProvider clock = _options.OpenClock;
+        long started = clock.GetTimestamp();
         (byte[] Data, string Version)? cm = await _store.GetAsync(CloudFileNames.CloudManifestKey(_prefix), ct).ConfigureAwait(false);
         if (_mode == CloudOpenMode.Reader)
         {
@@ -203,45 +206,73 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             return;
         }
 
-        CloudManifest existing = CloudManifest.Decode(cm.Value.Data);
-        SetManifest(existing, cm.Value.Version);
-        CloudCurrent? cur = await FindCurrentAsync(existing, ct).ConfigureAwait(false);
-        ulong firstFileNumber = existing.Current.FirstFileNumber;
-        ulong baseEpoch = 0;
-        string baseManifest = "";
-        long baseManifestSize = 0;
-        if (cur is null)
-        {
-            // Created, but the first writer died before its first CURRENT upload: the database is still empty.
-            if (localHasDb)
-            {
-                throw new RocksDbException(StatusCode.InvalidArgument,
-                    "the local directory " + _dbDir + " holds a database but the cloud database " + Describe("") + " has no CURRENT");
-            }
-        }
-        else
-        {
-            await CheckIdentityAsync(ct).ConfigureAwait(false);
-            long installed = await InstallCurrentAsync(cur.Value, appendOnly: false, ct).ConfigureAwait(false);
-            RemoveStaleLocalManifests(cur.Value.ManifestName);
-            RecoveredVersionState state = ManifestReader.RecoverFromDirectory(_local, _dbDir, null, out _);
-            CloudFileNames.Classify(cur.Value.ManifestName, out ulong manifestNumber);
-            firstFileNumber = Math.Max(firstFileNumber, Math.Max(state.NextFileNumber, manifestNumber + 1));
-            baseEpoch = cur.Value.Epoch;
-            baseManifest = cur.Value.ManifestName;
-            baseManifestSize = installed;
-        }
-
-        CloudManifest next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize);
+        CloudManifest next;
         string nextVersion;
-        try
+        for (int attempt = 1; ; attempt++)
         {
-            nextVersion = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), next.Encode(),
-                WriteCondition.IfVersionMatches(cm.Value.Version), ct).ConfigureAwait(false);
-        }
-        catch (ObjectStoreException e) when (e.Kind == ObjectStoreErrorKind.PreconditionFailed)
-        {
-            throw new RocksDbException(StatusCode.Busy, "another writer opened the cloud database " + Describe("") + " concurrently");
+            if (attempt > 1)
+            {
+                started = clock.GetTimestamp();
+                cm = await _store.GetAsync(CloudFileNames.CloudManifestKey(_prefix), ct).ConfigureAwait(false);
+                if (cm is null) throw RocksDbException.Corruption("the CLOUDMANIFEST of " + Describe("") + " disappeared while opening");
+            }
+            CloudManifest existing = CloudManifest.Decode(cm.Value.Data);
+            SetManifest(existing, cm.Value.Version);
+            CloudCurrent? cur = await FindCurrentAsync(existing, ct).ConfigureAwait(false);
+            ulong firstFileNumber = existing.Current.FirstFileNumber;
+            ulong baseEpoch = 0;
+            string baseManifest = "";
+            long baseManifestSize = 0;
+            if (cur is null)
+            {
+                // Created, but the first writer died before its first CURRENT upload: the database is still empty.
+                if (localHasDb)
+                {
+                    throw new RocksDbException(StatusCode.InvalidArgument,
+                        "the local directory " + _dbDir + " holds a database but the cloud database " + Describe("") + " has no CURRENT");
+                }
+            }
+            else
+            {
+                await CheckIdentityAsync(ct).ConfigureAwait(false);
+                long installed = await InstallCurrentAsync(cur.Value, appendOnly: false, ct).ConfigureAwait(false);
+                RemoveStaleLocalManifests(cur.Value.ManifestName);
+                RecoveredVersionState state = ManifestReader.RecoverFromDirectory(_local, _dbDir, null, out _);
+                CloudFileNames.Classify(cur.Value.ManifestName, out ulong manifestNumber);
+                firstFileNumber = Math.Max(firstFileNumber, Math.Max(state.NextFileNumber, manifestNumber + 1));
+                baseEpoch = cur.Value.Epoch;
+                baseManifest = cur.Value.ManifestName;
+                baseManifestSize = installed;
+            }
+
+            // A superseded writer deletes a file only FileDeletionDelay after the file became obsolete, and only if its fence
+            // check (made after that delay) still sees its own epoch. A file it can delete became obsolete after `started`,
+            // or our base would not name it, so committing before `started` + delay fences it off first. Half the delay is
+            // the budget; the rest is margin for the commit request. An open that took longer starts over with fresh reads.
+            TimeSpan budget = _options.FileDeletionDelay / 2;
+            if (_options.FileDeletionDelay >= CloudStorageOptions.MinDeletionDelayForOpenDeadline && clock.GetElapsedTime(started) > budget)
+            {
+                Statistics.AddWriterOpenRestart();
+                if (attempt >= MaxWriterOpenAttempts)
+                {
+                    throw new RocksDbException(StatusCode.TimedOut,
+                        "opening the cloud database " + Describe("") + " as the writer took longer than " + budget.TotalSeconds +
+                        " s (half of FileDeletionDelay) " + attempt + " times in a row; the object store is too slow");
+                }
+                continue;
+            }
+
+            next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize);
+            try
+            {
+                nextVersion = await PutVerifiedAsync(CloudFileNames.CloudManifestKey(_prefix), next.Encode(),
+                    WriteCondition.IfVersionMatches(cm.Value.Version), ct).ConfigureAwait(false);
+            }
+            catch (ObjectStoreException e) when (e.Kind == ObjectStoreErrorKind.PreconditionFailed)
+            {
+                throw new RocksDbException(StatusCode.Busy, "another writer opened the cloud database " + Describe("") + " concurrently");
+            }
+            break;
         }
         SetManifest(next, nextVersion);
         _epoch = next.Current.Epoch;
@@ -759,6 +790,9 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         Volatile.Write(ref _lastFenceCheckTicks, now);
     }
 
+    /// <summary>A writer open that keeps running past its deadline gives up after this many tries.</summary>
+    private const int MaxWriterOpenAttempts = 3;
+
     // ---- deletes -------------------------------------------------------------------------------------------------------
 
     private void ScheduleCloudDelete(string key)
@@ -1142,7 +1176,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
 public sealed class CloudFileSystemStatistics
 {
     private long _uploads, _uploadBytes, _uploadTicks, _metaUploads, _metaUploadBytes, _downloads, _downloadBytes, _metaDownloadBytes;
-    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens;
+    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens, _writerOpenRestarts;
 
     /// <summary>SST/blob/OPTIONS files uploaded.</summary>
     public long FilesUploaded => Interlocked.Read(ref _uploads);
@@ -1174,6 +1208,11 @@ public sealed class CloudFileSystemStatistics
     public long FailedDeletes => Interlocked.Read(ref _failedDeletes);
     /// <summary>Local copies evicted from a bounded cache.</summary>
     public long Evictions => Interlocked.Read(ref _evictions);
+    /// <summary>
+    /// Writer opens that started over because reading the database took more than half of
+    /// <see cref="CloudStorageOptions.FileDeletionDelay"/> before the new epoch could be committed.
+    /// </summary>
+    public long WriterOpenRestarts => Interlocked.Read(ref _writerOpenRestarts);
 
     internal void AddUpload(long bytes, TimeSpan t)
     {
@@ -1209,4 +1248,5 @@ public sealed class CloudFileSystemStatistics
     internal void AddFailedDelete() => Interlocked.Increment(ref _failedDeletes);
     internal void AddEviction() => Interlocked.Increment(ref _evictions);
     internal void AddRemoteOpen() => Interlocked.Increment(ref _remoteOpens);
+    internal void AddWriterOpenRestart() => Interlocked.Increment(ref _writerOpenRestarts);
 }
