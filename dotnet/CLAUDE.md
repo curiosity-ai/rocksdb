@@ -62,11 +62,18 @@ dotnet/
     Utilities/                  Transactions/, WriteBatchWithIndex/, Backup/
   src/RocksDb.Managed.Replication/             replication / switchover / Raft cluster layer (ported from rocksdb-sharp), transport-agnostic
   src/RocksDb.Managed.Replication.MagicOnion/  optional gRPC (MagicOnion) services/clients for it
+  src/RocksDb.Managed.Cloud/          cloud storage: CloudFileSystem (SST/MANIFEST in an object store, WAL local), CloudDatabase,
+                                      CloudMigration (local <-> cloud), IObjectStore + InMemoryObjectStore
+  src/RocksDb.Managed.Cloud.{S3,Azure,Gcs}/  IObjectStore on the official AWS / Azure / Google SDKs
+  src/RocksDb.Managed.Cloud.Cluster/  one writer + read replicas on shared cloud storage: object-store lease, quorum WAL
+                                      shipping, TCP transport
   tests/RocksDb.Managed.Tests/        unit tests (MSTest), pure managed (crash consistency, fault injection, concurrency)
   tests/RocksDb.Managed.CompatTests/  binary-compat tests against native RocksDB (in-process)
   tests/RocksDb.Managed.RoundTrip/    managed<->native DB round trips; native side runs in a child process
                                       (the test host re-invokes itself) so native crashes are captured
   tests/RocksDb.Managed.Replication.Tests/     in-process (in-memory transport), native-replica and gRPC tests
+  tests/RocksDb.Managed.Cloud.Tests/  IObjectStore conformance + database/cluster scenarios, in memory and on the
+                                      emulators (tools/cloud-emulators.sh); tools/RocksDb.Managed.Cloud.Soak is the chaos soak
   samples/QuickStart/                 every README example, runnable; sync-readme.py copies its snippets into README.md
   samples/{ReplicationTest,SwitchoverTest,ClusterTest}/  multi-process gRPC programs (ports of rocksdb-sharp's Tests/*)
   bench/RocksDb.Managed.Benchmarks/   db_bench-style runner (dbbench/compare/report) + BenchmarkDotNet micro benchmarks

@@ -370,6 +370,33 @@ tools/cluster-soak.sh --dir "$(mktemp -d)" --smoke                 # ~2.5-minute
 tools/cluster-soak.sh selftest                                     # every check catches its injected bug (~3 minutes)
 ```
 
+## Cloud tests (`tests/RocksDb.Managed.Cloud.Tests`)
+
+The cloud storage layer and its cluster layer. `ObjectStoreConformance` checks the `IObjectStore` contract (ranges,
+conditional writes, a single compare-and-swap winner, paged listing, multipart transfers); `CloudDatabaseScenarios`
+runs whole databases (cross-machine open, WAL recovery, compaction garbage collection, range reads without a local
+cache, readers following the writer, fencing of an old writer, migration local -> cloud -> local, copying a running
+database); `ClusterTests` runs in-process clusters (election, follower reads, failover without losing acknowledged
+writes, planned hand-over, isolated leader, TCP transport). Every class runs on `InMemoryObjectStore`; the emulator
+classes run when their endpoints are set and are otherwise Inconclusive:
+
+```bash
+eval "$(tools/cloud-emulators.sh start)"   # moto (S3), Azurite, fake-gcs-server; prints ROCKSDB_CLOUD_* variables
+dotnet test --project tests/RocksDb.Managed.Cloud.Tests -f net10.0
+tools/cloud-emulators.sh stop
+```
+
+| Variable | Store |
+|---|---|
+| `ROCKSDB_CLOUD_S3_ENDPOINT` (+ `ROCKSDB_CLOUD_S3_ACCESS_KEY` / `_SECRET_KEY`) | any S3-compatible endpoint (moto, MinIO, LocalStack) |
+| `ROCKSDB_CLOUD_AZURE_CONNECTION_STRING` | Azurite or a storage account |
+| `ROCKSDB_CLOUD_GCS_ENDPOINT` | fake-gcs-server's JSON API base URL |
+
+## Cloud cluster soak (`tools/RocksDb.Managed.Cloud.Soak`)
+
+Three node processes per provider emulator behind chaos TCP proxies, SIGKILL/SIGTERM restarts, partitions, quorum loss,
+object store latency/resets/outages and a checked workload. See [cloud-soak.md](cloud-soak.md).
+
 ## The QuickStart sample
 
 `samples/QuickStart` runs every README example and checks its results. It exits with code 1 if an example fails:

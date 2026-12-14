@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tests of the cloud storage layer and its cluster layer: an in-memory object store, plus the same scenarios against
+       cloud emulators (S3: moto/MinIO/LocalStack, Azure: Azurite, GCS: fake-gcs-server) when their endpoints are set,
+       see tools/cloud-emulators.sh and docs/testing.md. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+    <EnableMSTestRunner>true</EnableMSTestRunner>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MSTest" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed\RocksDb.Managed.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.S3\RocksDb.Managed.Cloud.S3.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Azure\RocksDb.Managed.Cloud.Azure.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Gcs\RocksDb.Managed.Cloud.Gcs.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Cluster\RocksDb.Managed.Cloud.Cluster.csproj" />
+  </ItemGroup>
+</Project>

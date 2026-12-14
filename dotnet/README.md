@@ -1324,6 +1324,21 @@ dotnet run --project tools/RocksDb.Managed.Tools -f net10.0 -- sst_dump --file=/
 `tools/RocksDb.Managed.AllocationProfile` measures the GC allocations of about 120 API scenarios (exact bytes per
 operation and the allocating call stacks); see [docs/allocations.md](docs/allocations.md#measuring-allocations).
 
+### Cloud storage and clustering
+
+`RocksDb.Managed.Cloud` keeps SST, blob and MANIFEST files in an object store (`RocksDb.Managed.Cloud.S3`,
+`.Azure`, `.Gcs`, each on the provider's official SDK) and the WAL on local disk; `CloudMigration` moves databases between
+local disk and the cloud in both directions. `RocksDb.Managed.Cloud.Cluster` runs one writer and any number of read
+replicas over the same objects, with failover that keeps every majority-acknowledged write. See
+[src/RocksDb.Managed.Cloud/README.md](src/RocksDb.Managed.Cloud/README.md) and
+[src/RocksDb.Managed.Cloud.Cluster/README.md](src/RocksDb.Managed.Cloud.Cluster/README.md).
+
+```csharp
+var cloud = new CloudStorageOptions { Store = new S3ObjectStore(new AmazonS3Client(), "my-bucket"), Prefix = "orders/" };
+await using CloudDatabase cdb = await CloudDatabase.OpenAsync("/var/lib/orders", cloud, new DbOptions { CreateIfMissing = true }, ct);
+await cdb.Database.PutAsync(key, value);
+```
+
 ## Error handling
 
 Native RocksDB returns a `Status`. The port throws `RocksDbException`, whose `Code` and `SubCode` have the same values
@@ -1466,6 +1481,9 @@ miss. See [docs/benchmarks.md](docs/benchmarks.md).
 | [docs/allocations.md](docs/allocations.md) | allocation-free usage guide: which APIs and patterns allocate nothing, the alternatives to the ones that do, and the allocation profiler |
 | [docs/validation.md](docs/validation.md) | file-by-file audit of the port against the C++ sources |
 | [src/RocksDb.Managed.Replication/README.md](src/RocksDb.Managed.Replication/README.md) | replication, switchover and Raft cluster layer |
+| [src/RocksDb.Managed.Cloud/README.md](src/RocksDb.Managed.Cloud/README.md) | cloud storage: SST/MANIFEST in S3, Azure Blob Storage or GCS with a local WAL, epochs and fencing, local cache, migration local <-> cloud |
+| [src/RocksDb.Managed.Cloud.Cluster/README.md](src/RocksDb.Managed.Cloud.Cluster/README.md) | clustering on shared cloud storage: object-store lease, majority-acknowledged WAL shipping, read replicas that share the SST objects |
+| [docs/cloud-soak.md](docs/cloud-soak.md) | the multi-hour fault-injection soak of the cloud cluster against the S3, Azure and GCS emulators, and its results |
 | [CLAUDE.md](CLAUDE.md) | contributor guide: goals, layout, porting conventions, API design rules |
 
 ## License

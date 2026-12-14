@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RocksDb.Managed.Cloud.Cluster</RootNamespace>
+    <AssemblyName>RocksDb.Managed.Cloud.Cluster</AssemblyName>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Clustering for RocksDb.Managed.Cloud: one writer elected through an object-store lease, read replicas that share the cloud SST files, and quorum-acknowledged WAL shipping for failover without data loss. Transport-agnostic.</Description>
+    <PackageTags>$(PackageTags);cloud;cluster;replication</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RocksDb.Managed.Cloud.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RocksDb.Managed.Cloud.Azure</RootNamespace>
+    <AssemblyName>RocksDb.Managed.Cloud.Azure</AssemblyName>
+    <Description>Azure Blob Storage object store for RocksDb.Managed.Cloud, on the official Azure SDK.</Description>
+    <PackageTags>$(PackageTags);cloud</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+    <PackageReference Include="Azure.Storage.Blobs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

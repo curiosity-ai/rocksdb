@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>RocksDb.Managed.Cloud.Gcs</RootNamespace>
+    <AssemblyName>RocksDb.Managed.Cloud.Gcs</AssemblyName>
+    <Description>Google Cloud Storage object store for RocksDb.Managed.Cloud, on the official Google Cloud client library.</Description>
+    <PackageTags>$(PackageTags);cloud</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+    <PackageReference Include="Google.Cloud.Storage.V1" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Multi-hour soak of the cloud cluster against an object store emulator: an orchestrator starts the emulator, a chaos
+    TCP proxy in front of it and between every pair of nodes, and three node processes; it runs a checked workload while
+    it kills (SIGKILL), restarts, partitions and slows nodes and breaks the object store, then verifies that no
+    acknowledged write was lost and that all replicas converge. See docs/cloud-soak.md.
+  -->
+  <PropertyGroup>
+    <TargetFrameworks>net10.0</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>RocksDb.Managed.Cloud.Soak</AssemblyName>
+    <RootNamespace>RocksDb.Managed.Cloud.Soak</RootNamespace>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ZLogger" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed\RocksDb.Managed.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud\RocksDb.Managed.Cloud.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.S3\RocksDb.Managed.Cloud.S3.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Azure\RocksDb.Managed.Cloud.Azure.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Gcs\RocksDb.Managed.Cloud.Gcs.csproj" />
+    <ProjectReference Include="..\..\src\RocksDb.Managed.Cloud.Cluster\RocksDb.Managed.Cloud.Cluster.csproj" />
+  </ItemGroup>
+</Project>
