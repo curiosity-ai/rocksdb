@@ -200,21 +200,36 @@ internal sealed class ChaosProxy : IAsyncDisposable
         }
         (Socket, Socket) pair = (client, upstream);
         lock (_lock) _active.Add(pair);
+        bool clean = false;
         try
         {
-            Task up = PumpAsync(client, upstream, toUpstream: true);
-            Task down = PumpAsync(upstream, client, toUpstream: false);
-            await Task.WhenAny(up, down).ConfigureAwait(false);
+            // Both directions run to their end: a peer that closes after its response (an HTTP server answering with
+            // "Connection: close") only half-closes the pair, and the bytes still in flight must reach the other side.
+            // A pump that fails (an injected reset, a dead socket) aborts both sockets, which ends the other pump too.
+            Task<bool> up = PumpAsync(client, upstream, toUpstream: true);
+            Task<bool> down = PumpAsync(upstream, client, toUpstream: false);
+            clean = await up.ConfigureAwait(false) & await down.ConfigureAwait(false);
         }
         finally
         {
             lock (_lock) _active.Remove(pair);
-            Abort(client);
-            Abort(upstream);
+            if (clean)
+            {
+                // Graceful: an abortive close (RST) here would discard data the kernel has not yet delivered.
+                client.Dispose();
+                upstream.Dispose();
+            }
+            else
+            {
+                Abort(client);
+                Abort(upstream);
+            }
         }
     }
 
-    private async Task PumpAsync(Socket from, Socket to, bool toUpstream)
+    /// <summary>Copies <paramref name="from"/> to <paramref name="to"/> until <paramref name="from"/> closes; returns false (after
+    /// aborting both sockets) when the copy ended any other way.</summary>
+    private async Task<bool> PumpAsync(Socket from, Socket to, bool toUpstream)
     {
         // Pooled: connections churn constantly under the injected resets, and a fresh buffer per connection and direction
         // ends up as old-generation garbage that inflates the orchestrator's heap.
@@ -227,7 +242,7 @@ internal sealed class ChaosProxy : IAsyncDisposable
                 if (n == 0)
                 {
                     to.Shutdown(SocketShutdown.Send);
-                    return;
+                    return true;
                 }
                 while (Blackhole && !_stop.IsCancellationRequested) await Task.Delay(100, _stop.Token).ConfigureAwait(false);
                 double p = Volatile.Read(ref toUpstream ? ref ResetUpProbability : ref ResetDownProbability);
@@ -236,7 +251,7 @@ internal sealed class ChaosProxy : IAsyncDisposable
                     Interlocked.Increment(ref ResetsInjected);
                     Abort(from);
                     Abort(to);
-                    return;
+                    return false;
                 }
                 int latency = LatencyMs;
                 int jitter = JitterMs;
@@ -247,12 +262,15 @@ internal sealed class ChaosProxy : IAsyncDisposable
         }
         catch (Exception)
         {
-            // connection gone
+            // Connection gone: make sure the other direction ends too.
+            Abort(from);
+            Abort(to);
         }
         finally
         {
             RocksArrayPool<byte>.Shared.Return(buffer); // every receive and send on it has completed
         }
+        return false; // stopped
     }
 
     public async ValueTask DisposeAsync()
