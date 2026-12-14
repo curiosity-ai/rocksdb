@@ -582,6 +582,7 @@ See src/RocksDb.Managed.Cloud/README.md, src/RocksDb.Managed.Cloud.Cluster/READM
 - [x] 4 h chaos soak passed on all three emulators (2026-12-13, 3.6-4.4 M acknowledged writes each, ~200 leader changes, 0 violations)
 - [ ] Azure: MANIFEST as an append blob (no whole-object re-upload per sync)
 - [ ] gRPC/mTLS transport for the cloud cluster (the TCP transport is unauthenticated)
+- [ ] Trim the CLOUDMANIFEST: it gains one epoch per writer open and is never trimmed (127 KB after 522 epochs in the 8 h soak); every open reads all of it. Drop epochs that own no live file and are not the base of a later epoch
 - [ ] Linearizable reads on the leader (read index / lease reads); followers are eventually consistent
 - [ ] Persistent secondary cache for range-read blocks (survives restarts with a bounded local cache)
 - [ ] Column families other than default on followers use default options (fine for reads; document per-CF comparators)

@@ -186,3 +186,50 @@ time.
 The S3 bucket, sampled every 5 minutes, stayed between 202 and 1,241 objects for the whole run, about 30-75 MiB, and
 rose and fell with no upward trend. At the end, every model key matched, followers caught up, and the database migrated
 back to a local directory matched key for key on all three providers.
+
+### First 8 h run (2026-12-13): Azure failed, fixed
+
+Code at 53b0ddb. Stopped on all three providers at 3 h 18 m after the Azure run reported data loss: 39 acknowledged
+writes were missing at 21:51:50, 61 by the time it was stopped; S3 and GCS had none yet.
+
+Cause: a candidate that had just taken the lease began opening the database as the writer, and its link to the store
+was blackholed for 14 s in the middle of that open. Nothing renewed its lease meanwhile, so it expired and another node
+legitimately became leader, recovered the WAL and flushed. When the stalled open resumed, it committed a new epoch
+without checking the lease. That fenced the real leader and started from its MANIFEST as read before the stall, so the
+real leader's later flushes (whose WAL it had already deleted) were lost. The nodes' RocksDB `LOG` files showed the
+stalled node finishing its writer open 8 s after the other node became leader.
+
+Fix (6afa445): `CloudStorageOptions.BeforeWriterCommit`, called after every read the new epoch depends on and right
+before its conditional CLOUDMANIFEST write. The cluster renews its lease there and abandons the open if the lease is
+gone. Because the commit is conditional on the CLOUDMANIFEST version read before the renewal, this needs no timing
+assumption. Test: `ClusterTests.ANodeWhoseWriterOpenOutlastsItsLeaseDoesNotFenceTheNextLeader` (fails 3 of 3 without the
+hook).
+
+### Second 8 h run (2026-12-13/14): Azure and GCS passed, S3 stalled (soak tool bug), fixed
+
+Code at 6afa445; seed 55318978 (S3) and 55318982 (Azure, GCS).
+
+| | Azure (Azurite) | GCS (fake-gcs-server) |
+|---|---|---|
+| Duration | 8 h 00 m | 8 h 00 m |
+| Acknowledged writes | 7,967,029 | 7,589,387 |
+| Uncertain / rejected writes | 1,395 / 811 | 1,751 / 665 |
+| Leader / follower read checks | 318,660 / 183,618 | 303,535 / 173,793 |
+| Leader changes (max term) | 437 (1582) | 433 (2101) |
+| Longest write gap | 44 s | 45 s |
+| Faults injected | 996 | 996 |
+| Violations | 0 | 0 |
+| Final verification | passed | passed |
+
+Faults per run: 150 leader kills, 99 follower kills, 73 majority kills, 74 whole-cluster kills, 57 graceful restarts,
+53 step-downs, 109 peer partitions, 78 peer-latency, 79 store outages, 120 store-reset and 104 store-latency windows.
+
+The S3 run had 6.29M acknowledged writes and no violations when, at 7 h 05 m, writes stopped: every node crashed at
+startup with "connection reset" while reading the CLOUDMANIFEST. Cause: when one side of a proxied connection closed
+(moto answers every request with `Connection: close`), the chaos proxy aborted both sockets with an RST, which discards
+bytes the kernel has not yet delivered. Small responses always arrived; the CLOUDMANIFEST had grown to 127 KB (522
+epochs) and lost its tail every time. Azurite and fake-gcs-server keep connections open, so they were not affected.
+Fixed in 898a6c2: the proxy forwards a clean close as a half-close and closes gracefully once both directions end. The
+S3 run was restarted on the fix (see below).
+
+The CLOUDMANIFEST grows by one epoch per leader change and is never trimmed (todo.md).
