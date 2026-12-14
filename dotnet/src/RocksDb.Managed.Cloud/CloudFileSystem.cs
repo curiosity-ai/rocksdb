@@ -215,6 +215,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
 
         CloudManifest next;
         string nextVersion;
+        int removed;
         for (int attempt = 1; ; attempt++)
         {
             if (attempt > 1)
@@ -230,6 +231,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
             ulong baseEpoch = 0;
             string baseManifest = "";
             long baseManifestSize = 0;
+            List<ulong> live = [];
             if (cur is null)
             {
                 // Created, but the first writer died before its first CURRENT upload: the database is still empty.
@@ -252,6 +254,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                 baseEpoch = cur.Value.Epoch;
                 baseManifest = cur.Value.ManifestName;
                 baseManifestSize = installed;
+                live = LiveFileNumbers(state, manifestNumber);
             }
 
             // A superseded writer deletes a file only FileDeletionDelay after the file became obsolete, and only if its fence
@@ -271,7 +274,12 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                 continue;
             }
 
-            next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize);
+            // Epochs that created none of the base state's files are dropped, so that the CLOUDMANIFEST stays as small as the
+            // set of epochs the database still has files from rather than growing with every writer open. Their leftover
+            // objects (files that were already obsolete) become orphans.
+            next = existing.WithNewEpoch(firstFileNumber, _options.WriterId, DateTimeOffset.UtcNow, baseEpoch, baseManifest, baseManifestSize)
+                .WithoutEpochsOwningNoneOf(live);
+            removed = existing.Epochs.Length + 1 - next.Epochs.Length;
             // Last, after every read the epoch is based on: the commit below is conditional on the version read before it.
             if (_options.BeforeWriterCommit is { } check) await check(ct).ConfigureAwait(false);
             try
@@ -287,6 +295,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         }
         SetManifest(next, nextVersion);
         _epoch = next.Current.Epoch;
+        Statistics.AddEpochsRemoved(removed);
         await LoadIndexAsync(_options.DeleteOrphansOnOpen, ct).ConfigureAwait(false);
         ScanLocalCache();
     }
@@ -304,7 +313,8 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         bool changed = false;
         if (cm.Value.Version != _manifestVersion)
         {
-            SetManifest(CloudManifest.Decode(cm.Value.Data), cm.Value.Version);
+            // Merged: the state this reader has open may still name files of epochs the writer has since dropped.
+            SetManifest(CloudManifest.MergedWith(CloudManifest.Decode(cm.Value.Data)), cm.Value.Version);
             changed = true;
         }
         CloudCurrent? found = await FindCurrentAsync(CloudManifest, cancellationToken).ConfigureAwait(false);
@@ -491,8 +501,10 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
                     orphans.Add(o.Key);
                 }
             }
-            else if (kind == CloudFileKind.Local)
+            else if (kind == CloudFileKind.Local || (kind == CloudFileKind.Current && epoch < map.Current.Epoch))
             {
+                // Older epochs' CURRENTs are never read again: an open uses the newest epoch's own CURRENT or its base MANIFEST.
+                // This also covers epochs dropped from the CLOUDMANIFEST, which the delete of older CURRENTs no longer lists.
                 orphans.Add(o.Key);
             }
         }
@@ -500,6 +512,22 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
         {
             foreach (string key in orphans) ScheduleCloudDelete(key);
         }
+    }
+
+    /// <summary>The files a recovered state still needs from the store: its tables and blob files, the MANIFEST and OPTIONS.</summary>
+    private static List<ulong> LiveFileNumbers(RecoveredVersionState state, ulong manifestNumber)
+    {
+        var live = new List<ulong> { manifestNumber };
+        if (state.CommittedOptionsFileNumber is ulong options) live.Add(options);
+        foreach (ColumnFamilyVersion cf in state.ColumnFamilies.Values)
+        {
+            foreach (IReadOnlyList<FileMetaData> level in cf.Levels)
+            {
+                foreach (FileMetaData f in level) live.Add(f.FileNumber);
+            }
+            foreach (ulong blob in cf.BlobFiles.Keys) live.Add(blob);
+        }
+        return live;
     }
 
     private void ScanLocalCache()
@@ -1300,7 +1328,7 @@ public sealed class CloudFileSystem : IFileSystem, IAsyncDisposable
 public sealed class CloudFileSystemStatistics
 {
     private long _uploads, _uploadBytes, _uploadTicks, _metaUploads, _metaUploadBytes, _downloads, _downloadBytes, _metaDownloadBytes;
-    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens, _writerOpenRestarts, _resumedDeletes;
+    private long _rangeReads, _rangeReadBytes, _rangeReadTicks, _deletes, _failedDeletes, _evictions, _remoteOpens, _writerOpenRestarts, _resumedDeletes, _epochsRemoved;
 
     /// <summary>SST/blob/OPTIONS files uploaded.</summary>
     public long FilesUploaded => Interlocked.Read(ref _uploads);
@@ -1342,6 +1370,10 @@ public sealed class CloudFileSystemStatistics
     /// towards <see cref="CloudStorageOptions.FileDeletionDelay"/>.
     /// </summary>
     public long ResumedDeletes => Interlocked.Read(ref _resumedDeletes);
+    /// <summary>
+    /// Epochs this writer's open dropped from the CLOUDMANIFEST because the database no longer has files they created.
+    /// </summary>
+    public long EpochsRemoved => Interlocked.Read(ref _epochsRemoved);
 
     internal void AddUpload(long bytes, TimeSpan t)
     {
@@ -1379,4 +1411,5 @@ public sealed class CloudFileSystemStatistics
     internal void AddRemoteOpen() => Interlocked.Increment(ref _remoteOpens);
     internal void AddWriterOpenRestart() => Interlocked.Increment(ref _writerOpenRestarts);
     internal void AddResumedDelete() => Interlocked.Increment(ref _resumedDeletes);
+    internal void AddEpochsRemoved(long n) => Interlocked.Add(ref _epochsRemoved, n);
 }

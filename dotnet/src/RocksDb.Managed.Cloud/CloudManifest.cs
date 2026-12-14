@@ -73,14 +73,64 @@ public sealed class CloudManifest
     public CloudEpoch Current => _epochs[^1];
 
     /// <summary>The epoch that created file number <paramref name="fileNumber"/>.</summary>
-    public ulong EpochOf(ulong fileNumber)
+    public ulong EpochOf(ulong fileNumber) => _epochs[IndexOf(fileNumber)].Epoch;
+
+    /// <summary>Index of the newest epoch whose first file number is at or below <paramref name="fileNumber"/> (0 if none).</summary>
+    private int IndexOf(ulong fileNumber)
     {
         CloudEpoch[] e = _epochs;
-        for (int i = e.Length - 1; i > 0; i--)
+        int lo = 1, hi = e.Length; // first index in [1, Length) with FirstFileNumber > fileNumber, or Length
+        while (lo < hi)
         {
-            if (fileNumber >= e[i].FirstFileNumber) return e[i].Epoch;
+            int mid = (lo + hi) >>> 1;
+            if (e[mid].FirstFileNumber <= fileNumber) lo = mid + 1;
+            else hi = mid;
         }
-        return e[0].Epoch;
+        return lo - 1;
+    }
+
+    /// <summary>
+    /// Returns a copy without the epochs that created none of <paramref name="liveFileNumbers"/> (the newest epoch is always
+    /// kept), or this instance when every epoch is still needed. Every live file number maps to the same epoch afterwards:
+    /// removing an epoch only widens the range of the epoch before it, and no live number falls in a removed range.
+    /// Numbers that do fall in a removed range now map to an epoch that does not hold them, so their objects become
+    /// orphans (see <see cref="CloudStorageOptions.DeleteOrphansOnOpen"/>).
+    /// </summary>
+    public CloudManifest WithoutEpochsOwningNoneOf(IEnumerable<ulong> liveFileNumbers)
+    {
+        ArgumentNullException.ThrowIfNull(liveFileNumbers);
+        var keep = new bool[_epochs.Length];
+        keep[^1] = true;
+        foreach (ulong n in liveFileNumbers) keep[IndexOf(n)] = true;
+        var list = new List<CloudEpoch>(_epochs.Length);
+        for (int i = 0; i < _epochs.Length; i++)
+        {
+            if (keep[i]) list.Add(_epochs[i]);
+        }
+        return list.Count == _epochs.Length ? this : new CloudManifest(DbId, list);
+    }
+
+    /// <summary>
+    /// The union of this manifest's epochs and <paramref name="newer"/>'s (a newer version of the same CLOUDMANIFEST, which
+    /// may have dropped epochs this one still lists). A reader keeps resolving the files of a state it still has open with
+    /// it after a writer removed their epochs from the stored object. Returns <paramref name="newer"/> when it lists every
+    /// epoch of this one, or when the two do not belong to one lineage.
+    /// </summary>
+    public CloudManifest MergedWith(CloudManifest newer)
+    {
+        ArgumentNullException.ThrowIfNull(newer);
+        var byEpoch = new SortedDictionary<ulong, CloudEpoch>();
+        foreach (CloudEpoch e in newer._epochs) byEpoch[e.Epoch] = e;
+        int before = byEpoch.Count;
+        foreach (CloudEpoch e in _epochs) byEpoch.TryAdd(e.Epoch, e);
+        if (byEpoch.Count == before) return newer;
+        CloudEpoch? previous = null;
+        foreach (CloudEpoch e in byEpoch.Values)
+        {
+            if (previous is { } p && e.FirstFileNumber < p.FirstFileNumber) return newer;
+            previous = e;
+        }
+        return new CloudManifest(newer.DbId, [.. byEpoch.Values]);
     }
 
     /// <summary>

@@ -37,6 +37,105 @@ public sealed class CloudFileSystemTests
     }
 
     [TestMethod]
+    public void CloudManifestDropsEpochsThatCreatedNoLiveFile()
+    {
+        var m = new CloudManifest("db-id", [new CloudEpoch(1, 0, "a", DateTimeOffset.UnixEpoch)]);
+        m = m.WithNewEpoch(10, "b", DateTimeOffset.UnixEpoch, 1, "MANIFEST-000005", 1)
+            .WithNewEpoch(20, "c", DateTimeOffset.UnixEpoch, 2, "MANIFEST-000012", 1)
+            .WithNewEpoch(20, "d", DateTimeOffset.UnixEpoch, 3, "MANIFEST-000012", 1) // created nothing before the next one
+            .WithNewEpoch(30, "e", DateTimeOffset.UnixEpoch, 4, "MANIFEST-000021", 1);
+        Assert.AreEqual(4UL, m.EpochOf(20), "equal first numbers: the newer epoch owns the range");
+        Assert.AreEqual(4UL, m.EpochOf(29));
+
+        CloudManifest trimmed = m.WithoutEpochsOwningNoneOf([5, 21, 25]);
+        CollectionAssert.AreEqual(new ulong[] { 1, 4, 5 }, Epochs(trimmed));
+        Assert.AreEqual(1UL, trimmed.EpochOf(5));
+        Assert.AreEqual(4UL, trimmed.EpochOf(21));
+        Assert.AreEqual(4UL, trimmed.EpochOf(25));
+        Assert.AreEqual(5UL, trimmed.EpochOf(30));
+        Assert.AreEqual("e", trimmed.Current.Writer);
+        Assert.AreEqual("MANIFEST-000021", CloudManifest.Decode(trimmed.Encode()).Current.BaseManifest);
+
+        CollectionAssert.AreEqual(new ulong[] { 5 }, Epochs(m.WithoutEpochsOwningNoneOf([])), "the newest epoch is always kept");
+        Assert.AreSame(trimmed, trimmed.WithoutEpochsOwningNoneOf([0, 20, 40]), "nothing to drop");
+    }
+
+    [TestMethod]
+    public void AReaderMergesTheEpochsAWriterDropped()
+    {
+        var full = new CloudManifest("db-id", [new CloudEpoch(1, 0, "a", DateTimeOffset.UnixEpoch)])
+            .WithNewEpoch(10, "b", DateTimeOffset.UnixEpoch, 1, "MANIFEST-000005", 1)
+            .WithNewEpoch(20, "c", DateTimeOffset.UnixEpoch, 2, "MANIFEST-000012", 1);
+        CloudManifest newer = full.WithNewEpoch(30, "d", DateTimeOffset.UnixEpoch, 3, "MANIFEST-000025", 1).WithoutEpochsOwningNoneOf([25]);
+        CollectionAssert.AreEqual(new ulong[] { 3, 4 }, Epochs(newer));
+
+        CloudManifest merged = full.MergedWith(newer);
+        CollectionAssert.AreEqual(new ulong[] { 1, 2, 3, 4 }, Epochs(merged));
+        Assert.AreEqual(2UL, merged.EpochOf(15), "a file of a dropped epoch still resolves to where it is stored");
+        Assert.AreEqual(4UL, merged.EpochOf(30));
+        Assert.AreSame(newer, newer.MergedWith(newer));
+        CloudManifest grown = newer.WithNewEpoch(40, "e", DateTimeOffset.UnixEpoch, 4, "MANIFEST-000031", 1);
+        Assert.AreSame(grown, newer.MergedWith(grown), "the newer one lists everything");
+    }
+
+    private static ulong[] Epochs(CloudManifest m)
+    {
+        var list = new ulong[m.Epochs.Length];
+        for (int i = 0; i < list.Length; i++) list[i] = m.Epochs[i].Epoch;
+        return list;
+    }
+
+    [TestMethod]
+    public async Task ReopeningTheWriterKeepsTheCloudManifestSmall()
+    {
+        // Every writer open adds an epoch. Once compaction has rewritten all of an epoch's files, the next open drops it, so
+        // the CLOUDMANIFEST lists only epochs the database still has files from, and their leftovers are deleted as orphans.
+        var store = new InMemoryObjectStore();
+        var cloud = new CloudStorageOptions { Store = store, Prefix = "t/" };
+        using var dir = new TempDir("trim");
+        using var r = new TempDir("trim-reader");
+        await using (CloudDatabase first = await CloudDatabase.OpenAsync(dir.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.Fill(first.Database, 0, 100);
+            await first.Database.FlushAsync();
+        }
+        await using CloudDatabase reader = await CloudDatabase.OpenReaderAsync(r.Sub("db"), r.Sub("sec"), cloud, new DbOptions(), CancellationToken.None);
+        long removed = 0;
+        const int Opens = 20;
+        for (int round = 1; round <= Opens; round++)
+        {
+            await using CloudDatabase db = await CloudDatabase.OpenAsync(dir.Path, cloud, T.Options(), CancellationToken.None);
+            T.AssertRange(db.Database, 0, 100, round - 1);
+            removed += db.FileSystem.Statistics.EpochsRemoved;
+            Assert.IsTrue(db.FileSystem.CloudManifest.Epochs.Length <= 3, "round " + round + ": " + db.FileSystem.CloudManifest.Epochs.Length + " epochs");
+            T.Fill(db.Database, 0, 100, round);
+            await db.Database.FlushAsync();
+            await db.Database.CompactRangeAsync();
+            if (round % 5 == 0)
+            {
+                await reader.RefreshAsync(CancellationToken.None);
+                await reader.Database.TryCatchUpWithPrimaryAsync();
+                T.AssertRange(reader.Database, 0, 100, round);
+            }
+        }
+        Assert.IsTrue(removed >= Opens - 3, "epochs dropped: " + removed);
+
+        await using (CloudDatabase last = await CloudDatabase.OpenAsync(dir.Path, cloud, T.Options(), CancellationToken.None))
+        {
+            T.AssertRange(last.Database, 0, 100, Opens);
+            CloudManifest map = last.FileSystem.CloudManifest;
+            var listed = new HashSet<ulong>();
+            foreach (CloudEpoch e in map.Epochs) listed.Add(e.Epoch);
+            await last.DisposeAsync();
+            foreach (string key in await T.KeysAsync(store, "t/"))
+            {
+                if (!CloudFileNames.TryParseKey("t/", key, out ulong epoch, out _)) continue;
+                Assert.IsTrue(listed.Contains(epoch), key + " is left under an epoch the CLOUDMANIFEST no longer lists");
+            }
+        }
+    }
+
+    [TestMethod]
     public void KeyLayout()
     {
         Assert.AreEqual("p/e000007/000123.sst", CloudFileNames.FileKey("p/", 7, "000123.sst"));

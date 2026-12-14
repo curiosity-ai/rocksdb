@@ -104,6 +104,14 @@ that commits in between.
 Objects that no epoch can reference any more (for example a zombie's outputs) are deleted when the next writer opens
 the database (`DeleteOrphansOnOpen`).
 
+The `CLOUDMANIFEST` does not grow with every writer open: when a writer commits its epoch, it drops every epoch that
+created none of the files its starting state still uses (tables, blob files, the MANIFEST, OPTIONS). Live files keep
+mapping to the same epoch, because dropping an epoch only widens the range of the one before it. Whatever is left under
+a dropped epoch's prefix (files that were already obsolete, its CURRENT) becomes an orphan and is deleted after
+`FileDeletionDelay`. A reader that refreshes keeps the epochs it already knew, so the files of the state it has open
+still resolve. `Statistics.EpochsRemoved` counts the epochs an open dropped. The list therefore holds the epochs the
+database still has files from: a handful once compaction has rewritten older files, instead of one entry per failover.
+
 ### Reads and the local cache
 
 `LocalCacheCapacityBytes` controls the local copies of SST and blob files:
