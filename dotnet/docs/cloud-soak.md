@@ -233,3 +233,22 @@ Fixed in 898a6c2: the proxy forwards a clean close as a half-close and closes gr
 S3 run was restarted on the fix (see below).
 
 The CLOUDMANIFEST grew by one epoch per leader change and was never trimmed; fixed in eb4d5c1 (epochs the database has no files from are dropped when a writer opens).
+
+### S3 8 h rerun (2026-12-14): passed
+
+Code at 898a6c2 (the chaos-proxy fix; before CLOUDMANIFEST trimming); seed 81382952.
+
+| | S3 (moto) |
+|---|---|
+| Duration | 8 h 00 m |
+| Acknowledged writes | 9,708,622 |
+| Uncertain / rejected writes | 2,487 / 921 |
+| Leader / follower read checks | 388,364 / 226,295 |
+| Leader changes (max term) | 435 (1719) |
+| Longest write gap | 54 s |
+| Faults injected | 993 |
+| Violations | 0 |
+| Final verification | passed |
+
+The bucket stayed between about 500 and 1,300 objects (40-100 MiB), with no upward trend. With this, all three providers
+have passed 8 h.
