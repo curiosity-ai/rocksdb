@@ -232,4 +232,4 @@ epochs) and lost its tail every time. Azurite and fake-gcs-server keep connectio
 Fixed in 898a6c2: the proxy forwards a clean close as a half-close and closes gracefully once both directions end. The
 S3 run was restarted on the fix (see below).
 
-The CLOUDMANIFEST grows by one epoch per leader change and is never trimmed (todo.md).
+The CLOUDMANIFEST grew by one epoch per leader change and was never trimmed; fixed in eb4d5c1 (epochs the database has no files from are dropped when a writer opens).
