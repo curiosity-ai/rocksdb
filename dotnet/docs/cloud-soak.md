@@ -250,5 +250,6 @@ Code at 898a6c2 (the chaos-proxy fix; before CLOUDMANIFEST trimming); seed 81382
 | Violations | 0 |
 | Final verification | passed |
 
-The bucket stayed between about 500 and 1,300 objects (40-100 MiB), with no upward trend. With this, all three providers
+The bucket, sampled every 5 minutes, held 439 to 2,361 objects (33-189 MiB; the peak at 10:05 fell back to about 1,200
+within 35 minutes) and ended at 951, with no upward trend. With this, all three providers
 have passed 8 h.
