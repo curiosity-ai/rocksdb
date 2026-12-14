@@ -253,3 +253,25 @@ Code at 898a6c2 (the chaos-proxy fix; before CLOUDMANIFEST trimming); seed 81382
 The bucket, sampled every 5 minutes, held 439 to 2,361 objects (33-189 MiB; the peak at 10:05 fell back to about 1,200
 within 35 minutes) and ended at 951, with no upward trend. With this, all three providers
 have passed 8 h.
+
+### Third 8 h run (2026-12-14): passed, with CLOUDMANIFEST trimming
+
+Code at b720ad7 (CLOUDMANIFEST trimming); seeds 113883645 (S3), 106590933 (Azure), 106590925 (GCS). Azure and GCS
+started at 12:25 UTC, S3 at 14:27 UTC (a first S3 start was killed after 1 h with 0 violations because the soak was
+launched from a background job that hit its time limit; no fault of the database).
+
+| | S3 (moto) | Azure (Azurite) | GCS (fake-gcs-server) |
+|---|---|---|---|
+| Duration | 8 h 00 m | 8 h 00 m | 8 h 00 m |
+| Acknowledged writes | 7,401,648 | 7,847,528 | 7,654,352 |
+| Uncertain / rejected writes | 1,483 / 866 | 1,295 / 802 | 1,553 / 681 |
+| Leader / follower read checks | 296,037 / 172,178 | 313,868 / 182,742 | 306,161 / 178,122 |
+| Leader changes (max term) | 402 (1591) | 412 (1438) | 399 (1865) |
+| Longest write gap | 73 s | 35 s | 32 s |
+| Faults injected | 1,006 | 998 | 1,001 |
+| Violations | 0 | 0 | 0 |
+| Final verification | passed | passed | passed |
+
+The S3 CLOUDMANIFEST, sampled every 5 minutes, stayed between 265 and 779 bytes for all 8 h (539 at the end; 127 KB
+after 7 h before the fix). The bucket mostly held 450-1,000 objects; it peaked twice (2,426 at 20:27 and 3,817 /
+303 MiB at 21:52) and was back near 1,000 within 30 minutes each time, ending at 1,110.
